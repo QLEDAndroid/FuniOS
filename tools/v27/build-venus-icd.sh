@@ -320,7 +320,28 @@ vn_GetMemoryHostPointerPropertiesEXT(
 """
 dm_s = dm_s + host_props_fn
 dm_p.write_text(dm_s)
-print("Patched Mesa Venus ICD for shrunk pools + VK_EXT_external_memory_host")
+
+# Disable guest-RAM feedback polling so host shadow_sync_from_gpu observes signals/results
+cmn_p = root / "src/virtio/vulkan/vn_common.c"
+cmn_s = cmn_p.read_text()
+old_perf = """   vn_env.perf =
+      parse_debug_string(os_get_option("VN_PERF"), vn_perf_options);
+}"""
+new_perf = """   vn_env.perf =
+      parse_debug_string(os_get_option("VN_PERF"), vn_perf_options);
+#ifdef __APPLE__
+   /* OneiOS guest-RAM BOs sync via host shadow_sync; guest-memory feedback
+    * polling never observes GPU writes until host wait/query triggers sync.
+    */
+   vn_env.perf |= VN_PERF_NO_SEMAPHORE_FEEDBACK |
+                  VN_PERF_NO_EVENT_FEEDBACK |
+                  VN_PERF_NO_QUERY_FEEDBACK;
+#endif
+}"""
+assert old_perf in cmn_s, "vn_common.c vn_env_init_once anchor not found"
+cmn_p.write_text(cmn_s.replace(old_perf, new_perf, 1))
+
+print("Patched Mesa Venus ICD for shrunk pools + VK_EXT_external_memory_host + NO_FEEDBACK")
 PY
 
 SDK="$(xcrun --sdk iphoneos --show-sdk-path)"

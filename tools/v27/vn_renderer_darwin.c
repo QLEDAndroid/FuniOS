@@ -239,6 +239,22 @@ dw_shmem_destroy(struct vn_renderer *renderer, struct vn_renderer_shmem *shmem)
    dw_shmem_destroy_now(renderer, shmem);
 }
 
+static bool
+dw_sync_controlq(struct dw_renderer *r)
+{
+   static const uint32_t nop_cmd = 0x4E4F5030u;
+   struct dw_execbuffer req = {
+      .flags = 0,
+      .ring_idx = 0,
+      .size = sizeof(nop_cmd),
+      .pad = 0,
+   };
+   struct dw_execbuffer_reply rep = { 0 };
+   size_t rep_sz = sizeof(rep);
+   return dw_call(r, DW_EXECBUFFER, &req, sizeof(req), &nop_cmd, sizeof(nop_cmd),
+                  &rep, &rep_sz) == KERN_SUCCESS;
+}
+
 static VkResult
 dw_bo_create_from_device_memory(struct vn_renderer *renderer,
                                 struct vn_renderer_submit_batch *batch,
@@ -263,6 +279,7 @@ dw_bo_create_from_device_memory(struct vn_renderer *renderer,
       free(bo);
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
    }
+   (void)dw_sync_controlq(r);
 
    bo->base.refcount = VN_REFCOUNT_INIT(1);
    bo->base.res_id = res_id;
@@ -302,6 +319,7 @@ vn_renderer_darwin_bo_create_from_host_pointer(struct vn_renderer *renderer,
       free(bo);
       return VK_ERROR_INVALID_EXTERNAL_HANDLE;
    }
+   (void)dw_sync_controlq(r);
 
    bo->base.refcount = VN_REFCOUNT_INIT(1);
    bo->base.res_id = rep.resource_id;

@@ -1,7 +1,7 @@
 # Vivo V27 5G (`V2231`) — iOS 27.0.1 (`24A446`) Project Handoff
 
-**Last updated:** `2026-12-13` (`526247d` boot verified pool + `op 5` fixed; `HOST_ALLOCATION_BIT_EXT` external buffer properties fix queued)  
-**Latest Checkpoint:** `526247d` live boot on `10DD6F0C9T0010U` confirmed `CREATE_GUEST_RES` (`24/24 ok=true`), `exhausted=0`, `0xe00002c2=0`, and `refusals +0`; remaining `NotRepresentable` in `metal2vulkan` fixed in `tools/v27/build-venus-icd.sh` (`vn_GetPhysicalDeviceExternalBufferProperties` + `vn_device_fix_create_info`), `.agents/` ignored in `.gitignore`.  
+**Last updated:** `2026-12-13` (`db17cb8` verified `NotRepresentable=0`; controlq barrier + `VN_PERF_NO_*_FEEDBACK` + `oneios_last_synced` queued)  
+**Latest Checkpoint:** `db17cb8` live boot on `10DD6F0C9T0010U` confirmed `NotRepresentable=0`, `1080x2400` `IOSurface` import (`20 MiB`), and `backboardd` `frames +6` (`4.58 ms` mean). Added `dw_sync_controlq` barrier (`vn_renderer_darwin.c`), `VN_PERF_NO_*_FEEDBACK` (`build-venus-icd.sh`), and `oneios_last_synced` sync guard (`build-venus-lib.sh`).  
 **Related:** [Status](vivo-v27.md) · [Architecture Audit](vivo-v27-audit.md) · [Changelog](../CHANGELOG.md)
 
 ---

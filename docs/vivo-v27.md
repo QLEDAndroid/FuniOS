@@ -1,7 +1,7 @@
 # Vivo V27 5G (`V2231`) — iOS 27.0.1 (`24A446`) Port Status
 
-**Updated:** `2026-12-13` (`526247d` boot test verified pool + `op 5` fixed; `HOST_ALLOCATION_BIT_EXT` external-buffer-properties fix queued for `build-v27-metal.yml`)  
-**Current Status:** On `526247d`, `CREATE_GUEST_RES` (`24/24 ok=true`), guest-RAM pool (`exhausted=0`), and `op 5` (`0xe00002c2=0`) all passed on Vivo V27 (`10DD6F0C9T0010U`). Fixed remaining `NotRepresentable` `IOSurface` import failure in `tools/v27/build-venus-icd.sh` (`vn_GetPhysicalDeviceExternalBufferProperties` + `vn_device_fix_create_info`).  
+**Updated:** `2026-12-13` (`db17cb8` verified `NotRepresentable=0` + `1080x2400` `IOSurface` import; controlq barrier + `VN_PERF_NO_*_FEEDBACK` + `oneios_last_synced` queued for parallel CI)  
+**Current Status:** On `db17cb8`, `NotRepresentable` is `0`, `backboardd` imported `1080x2400` `IOSurface`s (`20 MiB`) and ran `frames +6` (`4.58 ms` mean); fixed `postDetached` `invalid res_id` race (`dw_sync_controlq`) and guest-RAM feedback polling (`VN_PERF_NO_*_FEEDBACK` + `oneios_last_synced`).  
 **Docs:** [Handoff](vivo_v27_context_handoff.md) · [Architecture Audit](vivo-v27-audit.md) · [Changelog](../CHANGELOG.md)
 
 - **Target:** Vivo V27 5G (`V2231`), MediaTek Dimensity 7200 (`MT6886`), ARM **Mali-G610 MC4** (`vendor=0x13b5`, `device=0xa8670000`, Vulkan `1.3.219`, driver `0x9801000`), `7422 MiB` RAM, `39-bit` VA, locked bootloader + `ReSukiSU` temporary root.

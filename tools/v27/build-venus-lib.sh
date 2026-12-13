@@ -1180,6 +1180,25 @@ vkr_renderer_destroy_resource(uint32_t ctx_id, uint32_t res_id)
     print("Patched vkr_renderer.c for guest-RAM resource lifecycle")
 PYEOF
 
+python3 - "$V/src/venus/vkr_queue.h" <<'PYEOF'
+import sys
+from pathlib import Path
+
+p = Path(sys.argv[1])
+txt = p.read_text()
+if "oneios_last_synced" not in txt:
+    old_sem = """struct vkr_semaphore {
+   struct vkr_object base;
+};"""
+    new_sem = """struct vkr_semaphore {
+   struct vkr_object base;
+   uint64_t oneios_last_synced;
+};"""
+    assert old_sem in txt, "vkr_queue.h vkr_semaphore anchor not found"
+    p.write_text(txt.replace(old_sem, new_sem, 1))
+    print("Patched vkr_queue.h for per-semaphore shadow_sync tracking")
+PYEOF
+
 python3 - "$V/src/venus/vkr_queue.c" <<'PYEOF'
 import sys
 from pathlib import Path
@@ -1418,12 +1437,15 @@ vkr_dispatch_vkGetSemaphoreCounterValue(struct vn_dispatch_context *dispatch,
 {
    struct vkr_context *ctx = dispatch->data;
    struct vkr_device *dev = vkr_device_from_handle(args->device);
+   struct vkr_semaphore *sem = vkr_semaphore_from_handle(args->semaphore);
    struct vn_device_proc_table *vk = &dev->proc_table;
 
    vn_replace_vkGetSemaphoreCounterValue_args_handle(args);
    args->ret = vk->GetSemaphoreCounterValue(args->device, args->semaphore, args->pValue);
-   if (args->ret == VK_SUCCESS)
+   if (args->ret == VK_SUCCESS && args->pValue && *args->pValue > sem->oneios_last_synced) {
+      sem->oneios_last_synced = *args->pValue;
       oneios_shadow_sync_from_gpu(dev);
+   }
 
    static _Atomic uint32_t gsc_logs = 0;
    if (args->ret != VK_SUCCESS ||

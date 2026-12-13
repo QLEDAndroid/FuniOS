@@ -1,7 +1,7 @@
 # Vivo V27 5G (`V2231`) — iOS 27.0.1 (`24A446`) Port Status
 
-**Updated:** `2026-12-13` (`2ac7ed9` Lock Screen reached on Vivo V27; `build-v27-metal.yml` cached ICD-only fast path + App Store Stage C roadmap)  
-**Current Status:** On `2ac7ed9` (trimmed 300s boot), **iOS 27 Lock Screen rendered live** (`100%` battery, `Sun Dec 13`, dim `6:44` clock, flashlight/camera buttons, home bar; `0` `NotRepresentable`, `0` `invalid res_id`, `drawn` surfaces across `backboardd`/`SpringBoard`). Host `MemAvailable` hit `297 MiB` with `4008 MiB` zram swap used (`+211,666` swap-ins), so testing `--mem 2048` next is recommended. Added `actions/cache@v4` + ICD-only fast repack to [build-v27-metal.yml](../.github/workflows/build-v27-metal.yml).  
+**Updated:** `2026-12-13` (`dw_shmem_create` shmem-cache refcount-0 UAF fix queued in `vn_renderer_darwin.c`; `--ram 2048M` stability verified)  
+**Current Status:** Live `--ram 2048M` run of `2ac7ed9` avoided host OOM/valve unlocks (`MemAvailable` min `310 MiB`), delivered touch swipes (`112` HID reports, `0` dropped), completed `273/273` `ahb` display frames, played `117840` audio frames (`device 3` mixer), and initialized `2` cameras (`H9ISP` stage 5), before `launchd` triggered recovery reboot after 3 `backboardd` crashes (`SIGSEGV far=0x8` in `vn_renderer_shmem_cache_get` + `vn_ring_submit abort on fatal`) caused by missing `cached->refcount = VN_REFCOUNT_INIT(1)` in `dw_shmem_create()`. Fixed in [vn_renderer_darwin.c](../tools/v27/vn_renderer_darwin.c); rebuilding via [build-v27-metal.yml](../.github/workflows/build-v27-metal.yml).  
 **Docs:** [Handoff](vivo_v27_context_handoff.md) · [Architecture Audit](vivo-v27-audit.md) · [Changelog](../CHANGELOG.md)
 
 - **Target:** Vivo V27 5G (`V2231`), MediaTek Dimensity 7200 (`MT6886`), ARM **Mali-G610 MC4** (`vendor=0x13b5`, `device=0xa8670000`, Vulkan `1.3.219`, driver `0x9801000`), `7422 MiB` RAM, `39-bit` VA, locked bootloader + `ReSukiSU` temporary root.
@@ -17,6 +17,6 @@
 - **`build-v27-metal.yml`:** Default runner switched from `macos-15-intel` to `macos-26`.
 
 ## Active Next Steps
-1. **Interactive Home Screen & RAM Tuning (`--mem 2048`):** Boot with `--mem 2048` (and investigate dark `6:44` Lock Screen clock vibrancy / `MercuryPosterExtension` shader state + touch-to-Home Screen) while keeping `MemAvailable > 300 MiB` without `zram0` swap thrash.
-2. **Stage B Audio & Camera:** Debug silent speaker (`oneios-audio` / `AAudio` routing — `159600` frames already played cleanly) and black Camera viewfinder (`cameracaptured` / `H9ISP.mediacapture`).
+1. **Verify `dw_shmem_create` Fix Live (`--ram 2048M`):** Deploy rebuilt `vivo-v27-combined.gpuaddon` + `.cdhashes` and test sustained Home Screen stability, touch, speaker audio, and Camera viewfinder.
+2. **Stage B Audio & Camera:** Debug speaker routing (`oneios-audio` mixer track `device 3`, `117840` frames played) and Camera viewfinder (`cameracaptured` / `H9ISP.mediacapture`).
 3. **Stage C Roadmap:** Safe RAM/background trim (`7422 MiB` host, `2048–2560 MiB` guest), Dynamic Island + `Vivo V27 5G` identity, FlashCharge wattage bridge, Android ↔ iOS shared storage, App Store sign-in + download/install (`tools/sapd` + `denialofgravity/ios-redfin` `libmescal.m` / `sapd-wrap` / fresh-vnode re-sign), and toggleable rootless Jailbreak (`jb=0/1`) + Manager APK.

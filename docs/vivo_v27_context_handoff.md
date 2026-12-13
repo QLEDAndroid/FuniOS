@@ -1,7 +1,7 @@
 # Vivo V27 5G (`V2231`) — iOS 27.0.1 (`24A446`) Project Handoff
 
-**Last updated:** `2026-12-13` (`2ac7ed9` Lock Screen verified on Vivo V27; `build-v27-metal.yml` ICD-only cache fast path added)  
-**Latest Checkpoint:** Trimmed 300s boot of `2ac7ed9` on `10DD6F0C9T0010U` rendered the **iOS 27 Lock Screen** (`Sun Dec 13`, `100%` green battery, dim `6:44` clock, flashlight/camera buttons, home bar; `0` `NotRepresentable`, `0` `invalid res_id`, `shadow_sync from_gpu` `dirty_pages=2550`). Host `MemAvailable` dipped to `297 MiB` with `4008 MiB` swap used (`+211,666` swap-ins), so `--mem 2048` is recommended next. `.github/workflows/build-v27-metal.yml` now caches `oneios-tool` and `NativeAdrenoMetal.bundle` + `out/userland/camera` for fast ICD-only rebuilds (`force_full_metal: false`).  
+**Last updated:** `2026-12-13` (`dw_shmem_create` shmem-cache refcount-0 fix applied; `--ram 2048M` crash triage & subsystem checks logged)  
+**Latest Checkpoint:** Live `--ram 2048M` boot of `2ac7ed9` kept host `MemAvailable >= 310 MiB` with zero OOM/RAM valve unlocks, delivered physical touch (`112` HID reports, `0` dropped), scanned `273/273` `ahb` frames, played `117840` audio frames (`device 3`), and attached `2` cameras (`H9ISP`), but hit `launchd` recovery reboot after 3 `backboardd` crashes (`SIGSEGV far=0x8` in `vn_renderer_shmem_cache_get` `list_del` + `SIGABRT` `vn_ring_submit abort on fatal`). Root cause: `dw_shmem_create()` in `tools/v27/vn_renderer_darwin.c` returned cached shmem without resetting `cached->refcount = VN_REFCOUNT_INIT(1)`, causing UAF/list corruption; patched and rebuilt via `build-v27-metal.yml` (which also seeds `oneios-tool` + `metal-cache`).  
 **Related:** [Status](vivo-v27.md) · [Architecture Audit](vivo-v27-audit.md) · [Changelog](../CHANGELOG.md)
 
 ---

@@ -206,8 +206,10 @@ dw_shmem_create(struct vn_renderer *renderer, size_t size)
 {
    struct dw_renderer *r = (struct dw_renderer *)renderer;
    struct vn_renderer_shmem *cached = vn_renderer_shmem_cache_get(&r->shmem_cache, size);
-   if (cached)
+   if (cached) {
+      cached->refcount = VN_REFCOUNT_INIT(1);
       return cached;
+   }
 
    struct dw_shmem *s = calloc(1, sizeof(*s));
    if (!s)

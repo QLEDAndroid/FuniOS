@@ -12,11 +12,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - On `metal-cache` hits (`!force_full_metal`), skips `brew install llvm ...`, `rustup`, `UniXNU`/unused reference clones, and Metal/Camera rebuilds; rebuilds `libvulkan_virtio.dylib` (`mesa-droidvm`), injects it as `libvulkan_freedreno.dylib`, and repacks `vivo-v27-combined.gpuaddon` + `.cdhashes` via `oneios-tool ios addon`.
 
 ### Verified
+- **Live `--ram 2048M` run crash triage & subsystem checks (`2ac7ed9` on `10DD6F0C9T0010U`):**
+  - Host stability: zero Android LMK/OOM kills (`dmesg`), zero `oneios-venus` crashes, and zero RAM valve unlocks (lowest host `MemAvailable 310 MiB` at `287 s`).
+  - Display & touch: `vivo_ts` physical swipe delivered `112` HID reports (`0` dropped) and `display-present=ahb` completed `273/273` frames (`124 frames / 26 s`).
+  - Audio & camera: `oneios-audio` opened a `48000 Hz` 2-ch mixer track (`device 3`, `mmap 0`) and played `117840` of `153360` guest frames (`guest PCM peak 3243/32768`); `oneios-camera` detected `2` cameras and mounted `H9ISP.mediacapture` (`stage 5, status 0`) with `cameracaptured[61]` drawing `1` `4 MiB` surface.
 - **iOS 27 Lock Screen live on Vivo V27 (`2ac7ed9`, trimmed 300s boot on `10DD6F0C9T0010U`):**
   - Safe Android trim (`am kill-all` + `drop_caches`) raised host `free` from `78 MiB` to `1391 MiB` (`MemAvailable 3098 MiB`); reached Apple boot logo (`boot_trim_240s.png`, `22616` B) and full **iOS 27 Lock Screen** (`boot_trim_300s.png`, `50445` B: `Sun Dec 13`, `100%` green battery, dim `6:44` clock, flashlight/camera buttons, home bar).
   - Host `MemAvailable` still dipped to `297 MiB` around `270s`, triggering `unlocked by the valve` and `+211,666` swap-ins / `+614,891` swap-outs (`zram0` swap used `2461 -> 4008 MiB`); testing `--mem 2048` next is recommended.
 
 ### Fixed
+- **Venus shmem cache refcount-0 UAF / `backboardd` crash (`tools/v27/vn_renderer_darwin.c`):** Reset `cached->refcount = VN_REFCOUNT_INIT(1)` on `vn_renderer_shmem_cache_get()` hits in `dw_shmem_create()` (matching Mesa's `virtgpu_shmem_create` / `vtest_shmem_create`), fixing `backboardd` `SIGSEGV far=0x8` in `vn_renderer_shmem_cache_get` (`list_del`) and `SIGABRT` `vn_ring_submit abort on fatal` that caused `launchd` recovery reboot after 3 `backboardd` crashes on the `--ram 2048M` live run.
 - **Guest-RAM BO creation barrier & Venus feedback/shadow-sync fix (`tools/v27/vn_renderer_darwin.c`, `tools/v27/build-venus-icd.sh`, `tools/v27/build-venus-lib.sh`):**
   - Confirmed on `db17cb8` live Vivo V27 boot (`10DD6F0C9T0010U`): `NotRepresentable` dropped to `0`, `1080x2400` `IOSurface` imports (`10584064` / `10444800` B) succeeded (`wired IOSurface 2 (20 MiB)`), `backboardd` submitted `frames +6` (`4.58 ms` mean, `refusals +0`), and `oneios-display` accepted `swap 1..4`; identified two remaining bugs causing `invalid res_id 26/29` and `zero 2, drawn 0`.
   - Added synchronous `dw_sync_controlq()` (`DW_EXECBUFFER` 4-byte `0x4E4F5030` barrier) after `dw_create_and_map` and `DW_CREATE_BLOB_USER` in `tools/v27/vn_renderer_darwin.c` so `postDetached(CmdCreateBlob)` finishes `OP_CREATE_GUEST_RES` before `vkAllocateMemory` / Venus ring commands reference the `res_id`.

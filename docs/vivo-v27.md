@@ -1,6 +1,6 @@
 # Vivo V27 5G (`V2231`) — iOS 27.0.1 (`24A446`) Port Status
 
-**Updated:** `2026-12-13` (`dw_shmem_create` shmem-cache refcount-0 UAF fix queued in `vn_renderer_darwin.c`; `--ram 2048M` stability verified)  
+**Updated:** `2026-12-14` (Mali-G610 32-bit float `COLOR_ATTACHMENT_BLEND` fallback in `userland/metal/rt/bridge/src/abi/{device,shader}.rs`)  
 **Current Status:** Live `--ram 2048M` run of `2ac7ed9` avoided host OOM/valve unlocks (`MemAvailable` min `310 MiB`), delivered touch swipes (`112` HID reports, `0` dropped), completed `273/273` `ahb` display frames, played `117840` audio frames (`device 3` mixer), and initialized `2` cameras (`H9ISP` stage 5), before `launchd` triggered recovery reboot after 3 `backboardd` crashes (`SIGSEGV far=0x8` in `vn_renderer_shmem_cache_get` + `vn_ring_submit abort on fatal`) caused by missing `cached->refcount = VN_REFCOUNT_INIT(1)` in `dw_shmem_create()`. Fixed in [vn_renderer_darwin.c](../tools/v27/vn_renderer_darwin.c); rebuilding via [build-v27-metal.yml](../.github/workflows/build-v27-metal.yml).  
 **Docs:** [Handoff](vivo_v27_context_handoff.md) · [Architecture Audit](vivo-v27-audit.md) · [Changelog](../CHANGELOG.md)
 
@@ -11,6 +11,7 @@
 - **`VK_TIMEOUT` Resolved:** `backboardd[63]` (`ctx=16`), `cameracaptured[61]` (`ctx=18`), and `SpringBoard[30]` (`ctx=20`) all created Mali-G610 Metal devices, built `m2v` shader caches, and submitted GPU work (`submits +563 (fenced +6)`, `frames +3`, `RP enc +24 inst +16`, `vkWaitSemaphores ret=0 want0=1 cur0=1`, `fence timeouts +0`).
 
 ## Built / Queued for Next Live Boot Test
+- **Mali-G610 32-bit float color-attachment blend fallback (`userland/metal/rt/bridge/src/abi/{device,shader}.rs`):** Clears `blending_enabled` when `R32Float`/`RG32Float`/`RGBA32Float` lacks `COLOR_ATTACHMENT_BLEND`, fixing `backboardd` `VK_FORMAT_R32_SFLOAT` render-pipeline abort (`abi::stored()` unchanged).
 - **`VK_EXT_external_memory_host` + `IOSurface` Import (`build-venus-icd.sh`, `vn_renderer_darwin.c`):** Native Darwin implementation wiring `VkImportMemoryHostPointerInfoEXT` through `DW_CREATE_BLOB_USER` (`BLOB_HOST3D_GUEST`), eliminating `SpringBoard[30] problem surface import refused ... symbol: None` (`frame 1..33 blank`).
 - **Zero-Pool `BLOB_HOST3D_GUEST` Shadow Sync + Shrunk Venus Shmem (`gpu3d_venus.rs`, `oneios_venus.rs`, `build-venus-lib.sh`, `build-venus-icd.sh`):** Moves `VkDeviceMemory` and `IOSurface` allocations onto `2560 MiB` guest RAM via `OP_CREATE_GUEST_RES` + `VENUS_RAM_HOST_VA` and shrinks per-context Venus transport shmem (`8 MiB -> 1 MiB` CS, `1 MiB -> 256 KiB` reply), fixing `venus_host pool: exhausted (8388608 wanted)` on 4th+ contexts.
 - **`op 5 0xe00002c2` Fix (`vn_renderer_darwin.c`, `gpu3d_venus.rs`):** 4-byte `VENUS_NOP_CMD` for fence-only `dw_submit`.

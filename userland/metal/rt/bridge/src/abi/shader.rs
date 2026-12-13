@@ -492,7 +492,7 @@ fn optional_format(value: u64) -> Result<Option<PixelFormat>, String> {
     if value == 0 { Ok(None) } else { raw::<PixelFormat>(value, "pixel format").map(Some) }
 }
 
-fn render_descriptor(descriptor: *const NmbRenderPipelineDescriptor) -> Result<RenderPipelineDescriptor, String> {
+fn render_descriptor(device: Option<&NmbDevice>, descriptor: *const NmbRenderPipelineDescriptor) -> Result<RenderPipelineDescriptor, String> {
     let d = get(descriptor)?;
     let vertex = get(d.vertex)?
         .descriptor()
@@ -510,9 +510,25 @@ fn render_descriptor(descriptor: *const NmbRenderPipelineDescriptor) -> Result<R
         if c.format == 0 {
             continue;
         }
-        let mut a = ColorAttachmentDescriptor::new(super::pixel_format(c.format, "color format")?);
+        let fmt = super::pixel_format(c.format, "color format")?;
+        let mut a = ColorAttachmentDescriptor::new(fmt);
         a.write_mask = raw::<ColorWriteMask>(c.write_mask, "write mask")?;
         a.blending_enabled = c.blending != 0;
+        if a.blending_enabled {
+            if let Some(dev) = device {
+                let vk_fmt = match fmt {
+                    PixelFormat::R32Float => Some(ash::vk::Format::R32_SFLOAT),
+                    PixelFormat::RG32Float => Some(ash::vk::Format::R32G32_SFLOAT),
+                    PixelFormat::RGBA32Float => Some(ash::vk::Format::R32G32B32A32_SFLOAT),
+                    _ => None,
+                };
+                if let Some(vk_fmt) = vk_fmt {
+                    if !super::device::format_has(dev, vk_fmt, ash::vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND) {
+                        a.blending_enabled = false;
+                    }
+                }
+            }
+        }
         a.source_rgb_blend_factor = raw::<BlendFactor>(c.source_rgb, "blend factor")?;
         a.destination_rgb_blend_factor = raw::<BlendFactor>(c.destination_rgb, "blend factor")?;
         a.rgb_blend_operation = raw::<BlendOperation>(c.rgb_operation, "blend operation")?;
@@ -573,7 +589,10 @@ pub extern "C" fn nmb_render_pipeline_new(device: *mut NmbDevice, descriptor: *c
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nmb_render_pipeline_new_with_options(device: *mut NmbDevice, descriptor: *const NmbRenderPipelineDescriptor,
                                                               _options: *const NmbPipelineOptions) -> *mut NmbRenderPipeline {
-    guard(std::ptr::null_mut(), || Ok(boxed(NmbRenderPipeline(make_render(get(device)?, &render_descriptor(descriptor)?)?))))
+    guard(std::ptr::null_mut(), || {
+        let dev = get(device)?;
+        Ok(boxed(NmbRenderPipeline(make_render(dev, &render_descriptor(Some(dev), descriptor)?)?)))
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -733,7 +752,7 @@ fn reflection_handle(json: String) -> Result<*mut NmbReflection, String> {
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_render_pipeline_reflection(descriptor: *const NmbRenderPipelineDescriptor) -> *mut NmbReflection {
     guard(std::ptr::null_mut(), || {
-        let reflection = render_descriptor(descriptor)?.reflection(&budget()).map_err(e("render pipeline reflection"))?;
+        let reflection = render_descriptor(None, descriptor)?.reflection(&budget()).map_err(e("render pipeline reflection"))?;
         let mut json = String::from("{");
         reflection_json::stage(&mut json, "vertex", reflection.vertex_bindings());
         json.push(',');
@@ -785,7 +804,8 @@ pub extern "C" fn nmb_binary_archive_release(archive: *mut NmbBinaryArchive) {
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_binary_archive_add_render(archive: *mut NmbBinaryArchive, descriptor: *const NmbRenderPipelineDescriptor) -> bool {
     guard(false, || {
-        make_render(device_of(get(archive)?.0), &render_descriptor(descriptor)?)?;
+        let dev = device_of(get(archive)?.0);
+        make_render(dev, &render_descriptor(Some(dev), descriptor)?)?;
         Ok(true)
     })
 }

@@ -579,7 +579,7 @@ pub unsafe extern "C" fn nmb_device_answer_selector(index: usize, kind: *mut u32
     selector.as_ptr()
 }
 
-fn format_has(d: &NmbDevice, format: ash::vk::Format, feature: ash::vk::FormatFeatureFlags) -> bool {
+pub(crate) fn format_has(d: &NmbDevice, format: ash::vk::Format, feature: ash::vk::FormatFeatureFlags) -> bool {
     let (_, raw) = d.instance.raw();
     // SAFETY: the instance listed the device.
     let p = unsafe { raw.get_physical_device_format_properties(d.physical.raw(), format) };

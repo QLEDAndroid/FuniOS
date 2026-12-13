@@ -41,6 +41,12 @@ jobs:
           path: tools/oneios-tool/target/release/oneios-tool
           key: ${{ runner.os }}-${{ runner.arch }}-oneios-tool-${{ hashFiles('tools/oneios-tool/**') }}
 
+      - name: Compute cache key slug
+        id: cache-key
+        env:
+          TARGET: ${{ inputs.target }}
+        run: echo "target=$(echo "$TARGET" | sed 's/[^A-Za-z0-9._-]/_/g')" >> "$GITHUB_OUTPUT"
+
       - name: Cache prebuilt Metal + Camera bundle
         id: metal-cache
         uses: actions/cache@v4
@@ -48,7 +54,7 @@ jobs:
           path: |
             out/v27-metal/NativeAdrenoMetal.bundle
             out/userland/camera
-          key: ${{ runner.os }}-${{ runner.arch }}-v27-metal-cam-${{ inputs.target }}-${{ hashFiles('scripts/setup/get-references.sh', 'userland/metal/**', 'userland/camera/**', 'tools/v27/patch-mali-metal-floor.py', 'tools/oneios-tool/crates/oneios-ios/src/metal.rs') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-v27-metal-cam-${{ steps.cache-key.outputs.target }}-${{ hashFiles('scripts/setup/get-references.sh', 'userland/metal/**', 'userland/camera/**', 'tools/v27/patch-mali-metal-floor.py', 'tools/oneios-tool/crates/oneios-ios/src/metal.rs') }}
 
       - name: Cache Cargo registry and git
         if: steps.tool-cache.outputs.cache-hit != 'true' || steps.metal-cache.outputs.cache-hit != 'true' || inputs.force_full_metal

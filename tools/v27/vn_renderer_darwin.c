@@ -9,6 +9,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
@@ -83,10 +84,19 @@ struct dw_bo {
 struct dw_sync {
    struct vn_renderer_sync base;
    uint64_t value;
+   uint64_t pending_value;
    uint32_t ring;
    uint64_t fence;
    bool has_fence;
 };
+
+static uint64_t
+dw_now_ns(void)
+{
+   struct timespec ts;
+   clock_gettime(CLOCK_MONOTONIC, &ts);
+   return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
 
 static kern_return_t
 dw_call(struct dw_renderer *r,
@@ -302,12 +312,35 @@ static void dw_bo_flush(struct vn_renderer *r, struct vn_renderer_bo *bo, VkDevi
 static void dw_bo_invalidate(struct vn_renderer *r, struct vn_renderer_bo *bo, VkDeviceSize o, VkDeviceSize s) {}
 
 static VkResult
+dw_sync_wait_one(struct dw_renderer *r, struct dw_sync *s, uint64_t timeout_ns)
+{
+   if (!s->has_fence)
+      return VK_SUCCESS;
+   struct dw_wait_fence req = {
+      .ring_idx = s->ring,
+      .pad = 0,
+      .fence = s->fence,
+      .timeout_ns = timeout_ns > (uint64_t)INT64_MAX ? (uint64_t)INT64_MAX : timeout_ns,
+   };
+   kern_return_t kr = dw_call(r, DW_WAIT_FENCE, &req, sizeof(req), NULL, 0, NULL, NULL);
+   if (kr == KERN_OPERATION_TIMED_OUT)
+      return VK_TIMEOUT;
+   if (kr != KERN_SUCCESS)
+      return VK_ERROR_DEVICE_LOST;
+   if (s->pending_value > s->value)
+      s->value = s->pending_value;
+   s->has_fence = false;
+   return VK_SUCCESS;
+}
+
+static VkResult
 dw_sync_create(struct vn_renderer *renderer, uint64_t initial_val, struct vn_renderer_sync **out_sync)
 {
    struct dw_sync *s = calloc(1, sizeof(*s));
    if (!s)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    s->value = initial_val;
+   s->pending_value = initial_val;
    *out_sync = &s->base;
    return VK_SUCCESS;
 }
@@ -326,14 +359,20 @@ dw_sync_reset(struct vn_renderer *r, struct vn_renderer_sync *sync)
 {
    struct dw_sync *s = (struct dw_sync *)sync;
    s->value = 0;
+   s->pending_value = 0;
    s->has_fence = false;
    return VK_SUCCESS;
 }
 
 static VkResult
-dw_sync_read(struct vn_renderer *r, struct vn_renderer_sync *sync, uint64_t *val)
+dw_sync_read(struct vn_renderer *renderer, struct vn_renderer_sync *sync, uint64_t *val)
 {
    struct dw_sync *s = (struct dw_sync *)sync;
+   if (s->has_fence) {
+      VkResult res = dw_sync_wait_one((struct dw_renderer *)renderer, s, 0);
+      if (res == VK_ERROR_DEVICE_LOST)
+         return res;
+   }
    *val = s->value;
    return VK_SUCCESS;
 }
@@ -343,6 +382,7 @@ dw_sync_write(struct vn_renderer *r, struct vn_renderer_sync *sync, uint64_t val
 {
    struct dw_sync *s = (struct dw_sync *)sync;
    s->value = val;
+   s->pending_value = val;
    s->has_fence = false;
    return VK_SUCCESS;
 }
@@ -351,6 +391,15 @@ static VkResult
 dw_submit(struct vn_renderer *renderer, const struct vn_renderer_submit_batch *batch)
 {
    struct dw_renderer *r = (struct dw_renderer *)renderer;
+   for (uint32_t i = 0; i < batch->sync_count; i++) {
+      struct dw_sync *s = (struct dw_sync *)batch->syncs[i];
+      if (s->has_fence && s->ring != batch->ring_idx) {
+         VkResult wr = dw_sync_wait_one(r, s, UINT64_MAX);
+         if (wr != VK_SUCCESS)
+            return wr;
+      }
+   }
+
    bool want_fence = batch->sync_count > 0;
    struct dw_execbuffer req = {
       .flags = want_fence ? DW_EXEC_FENCE : 0,
@@ -368,7 +417,7 @@ dw_submit(struct vn_renderer *renderer, const struct vn_renderer_submit_batch *b
       struct dw_sync *s = (struct dw_sync *)batch->syncs[i];
       s->ring = batch->ring_idx;
       s->fence = rep.fence;
-      s->value = batch->sync_values[i];
+      s->pending_value = batch->sync_values[i];
       s->has_fence = true;
    }
    return VK_SUCCESS;
@@ -378,22 +427,75 @@ static VkResult
 dw_wait(struct vn_renderer *renderer, const struct vn_renderer_wait *wait)
 {
    struct dw_renderer *r = (struct dw_renderer *)renderer;
+   if (wait->sync_count == 0)
+      return VK_SUCCESS;
+
+   bool infinite = (wait->timeout == UINT64_MAX);
+   uint64_t deadline = (infinite || wait->timeout == 0) ? 0 : dw_now_ns() + wait->timeout;
+
+   if (wait->wait_any) {
+      while (true) {
+         for (uint32_t i = 0; i < wait->sync_count; i++) {
+            struct dw_sync *s = (struct dw_sync *)wait->syncs[i];
+            uint64_t target = wait->sync_values ? wait->sync_values[i] : 0;
+            if (!s->has_fence) {
+               if (!wait->sync_values || s->value >= target)
+                  return VK_SUCCESS;
+               continue;
+            }
+            uint64_t poll_ns = 0;
+            if (wait->sync_count == 1) {
+               if (infinite) {
+                  poll_ns = UINT64_MAX;
+               } else if (wait->timeout > 0) {
+                  uint64_t now = dw_now_ns();
+                  poll_ns = now < deadline ? deadline - now : 0;
+               }
+            }
+            VkResult res = dw_sync_wait_one(r, s, poll_ns);
+            if (res == VK_ERROR_DEVICE_LOST)
+               return res;
+            if (res == VK_SUCCESS && (!wait->sync_values || s->value >= target))
+               return VK_SUCCESS;
+         }
+         if (wait->timeout == 0)
+            return VK_TIMEOUT;
+         uint64_t rem = infinite ? 1000000ull : 0;
+         if (!infinite) {
+            uint64_t now = dw_now_ns();
+            if (now >= deadline)
+               return VK_TIMEOUT;
+            rem = deadline - now;
+            if (rem > 1000000ull)
+               rem = 1000000ull;
+         }
+         struct timespec req = { .tv_sec = 0, .tv_nsec = (long)rem };
+         nanosleep(&req, NULL);
+      }
+   }
+
    for (uint32_t i = 0; i < wait->sync_count; i++) {
       struct dw_sync *s = (struct dw_sync *)wait->syncs[i];
-      if (!s->has_fence)
+      uint64_t target = wait->sync_values ? wait->sync_values[i] : 0;
+      if (!s->has_fence) {
+         if (wait->sync_values && s->value < target)
+            return VK_TIMEOUT;
          continue;
-      struct dw_wait_fence req = {
-         .ring_idx = s->ring,
-         .pad = 0,
-         .fence = s->fence,
-         .timeout_ns = wait->timeout > (uint64_t)INT64_MAX ? (uint64_t)INT64_MAX : wait->timeout,
-      };
-      kern_return_t kr = dw_call(r, DW_WAIT_FENCE, &req, sizeof(req), NULL, 0, NULL, NULL);
-      if (kr == KERN_OPERATION_TIMED_OUT)
+      }
+      uint64_t rem = 0;
+      if (infinite) {
+         rem = UINT64_MAX;
+      } else if (wait->timeout > 0) {
+         uint64_t now = dw_now_ns();
+         if (now >= deadline)
+            return VK_TIMEOUT;
+         rem = deadline - now;
+      }
+      VkResult res = dw_sync_wait_one(r, s, rem);
+      if (res != VK_SUCCESS)
+         return res;
+      if (wait->sync_values && s->value < target)
          return VK_TIMEOUT;
-      if (kr != KERN_SUCCESS)
-         return VK_ERROR_DEVICE_LOST;
-      s->has_fence = false;
    }
    return VK_SUCCESS;
 }
@@ -488,6 +590,7 @@ vn_renderer_create_darwin(struct vn_instance *instance,
       memcpy(info->vk_extension_mask, &caps[5], sizeof(info->vk_extension_mask));
    }
    info->max_timeline_count = DARWIN_MAX_RINGS;
+   /* ONEIOS_CAPSET_EXTRA */
 
    vn_renderer_shmem_cache_init(&r->shmem_cache, &r->base, dw_shmem_destroy_now);
 

@@ -3,7 +3,7 @@
 //! Loads /system/lib64/libvulkan.so via dlopen (no static NEEDED entry) and imports dma-buf fds
 //! via VK_EXT_external_memory_dma_buf + VK_KHR_external_fence_fd.
 
-use crate::gpu3d::{Entry, Errno, Gpu3d, LogFn, Pool, Retire, MAP_CACHE_CACHED, MAP_CACHE_UNCACHED};
+use crate::gpu3d::{Entry, Errno, Gpu3d, LogFn, Pool, Retire, BLOB_FLAG_MAPPABLE, MAP_CACHE_CACHED, MAP_CACHE_UNCACHED};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -669,19 +669,13 @@ fn ipc_status(rep: &[u8]) -> Result<(), Errno> {
 
 struct IpcBlob {
     ctx: u32,
-    base: u64,
     off: u64,
-    size: u64,
     mapped: bool,
     cache: u32,
-    in_ram_pool: bool,
 }
 
 struct IpcConn {
     fd: RawFd,
-    pool: Pool,
-    pool_host: usize,
-    pool_pa: u64,
     pool_fd_off: u64,
     pool_size: u64,
     blobs: HashMap<u32, IpcBlob>,
@@ -707,43 +701,35 @@ fn conn_create_blob(c: &mut IpcConn, ctx: u32, res: u32, blob_id: u64, size: u64
     req_u32(&mut req, flags);
     let (rep, fd) = c.call(&req, None)?;
     ipc_status(&rep)?;
-    if rep.len() < 64 || c.pool_host == 0 {
+    if rep.len() < 64 {
+        if let Some(fd) = fd {
+            let _ = unsafe { OwnedFd::from_raw_fd(fd) };
+        }
         return Err(Errno(libc::EIO));
     }
     let fd_type = ipc_u32(&rep, 4);
     let map_info = ipc_u32(&rep, 8);
     let fd_offset = ipc_u64(&rep, 12);
-    let alloc_size = ipc_u64(&rep, 20);
-    let Some(fd) = fd else { return Err(Errno(libc::EIO)) };
-    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-    let cache = if map_info == 2 { MAP_CACHE_UNCACHED } else { MAP_CACHE_CACHED };
-    if fd_type == 2 && c.pool_size > 0 && fd_offset >= c.pool_fd_off && fd_offset.saturating_add(size.max(4096)) <= c.pool_fd_off.saturating_add(c.pool_size) {
-        let off = fd_offset - c.pool_fd_off;
-        c.blobs.insert(res, IpcBlob { ctx, base: off, off, size: size.max(4096), mapped: true, cache, in_ram_pool: true });
+    let _owned = fd.map(|f| unsafe { OwnedFd::from_raw_fd(f) });
+    if (flags & BLOB_FLAG_MAPPABLE) == 0 {
+        c.blobs.insert(res, IpcBlob { ctx, off: 0, mapped: false, cache: 0 });
         return Ok(());
     }
-    let len = alloc_size.max(size).max(4096);
-    let delta = fd_offset & 0xfff;
-    let map_len = (len + delta).saturating_add(0xfff) & !0xfff;
-    let off = c.pool.alloc(map_len).ok_or(Errno(libc::ENOMEM))?;
-    let dst = (c.pool_host as *mut u8).wrapping_add(off as usize);
-    let p = unsafe {
-        libc::mmap(
-            dst.cast(),
-            map_len as usize,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_SHARED | libc::MAP_FIXED,
-            owned.as_raw_fd(),
-            (fd_offset - delta) as libc::off_t,
-        )
-    };
-    if p == libc::MAP_FAILED {
-        c.pool.release(off, map_len);
-        return Err(Errno(libc::EIO));
-    }
+    let aligned = (size.max(4096) + 0xfff) & !0xfff;
     let cache = if map_info == 2 { MAP_CACHE_UNCACHED } else { MAP_CACHE_CACHED };
-    c.blobs.insert(res, IpcBlob { ctx, base: off, off: off + delta, size: map_len, mapped: true, cache, in_ram_pool: false });
-    Ok(())
+    if fd_type == 2
+        && c.pool_size > 0
+        && fd_offset >= c.pool_fd_off
+        && fd_offset.saturating_add(aligned) <= c.pool_fd_off.saturating_add(c.pool_size)
+    {
+        let off = fd_offset - c.pool_fd_off;
+        c.blobs.insert(res, IpcBlob { ctx, off, mapped: true, cache });
+        return Ok(());
+    }
+    eprintln!(
+        "gpu3d_venus: refusing non-pool mappable blob ctx={ctx} res={res} blob_id={blob_id} fd_type={fd_type} fd_off=0x{fd_offset:x} size={size}"
+    );
+    Err(Errno(libc::ENOMEM))
 }
 
 fn conn_destroy_blob(c: &mut IpcConn, res: u32) {
@@ -754,15 +740,6 @@ fn conn_destroy_blob(c: &mut IpcConn, res: u32) {
     req_u32(&mut req, ctx);
     req_u32(&mut req, res);
     let _ = c.call(&req, None);
-    if let Some(b) = blob {
-        if !b.in_ram_pool {
-            if b.mapped {
-                let addr = (c.pool_host as *mut u8).wrapping_add(b.base as usize);
-                unsafe { libc::munmap(addr.cast(), b.size as usize) };
-            }
-            c.pool.release(b.base, b.size);
-        }
-    }
 }
 
 pub struct IpcRenderer {
@@ -815,7 +792,7 @@ pub fn open_ipc(
     ram_fd: RawFd,
     ram_phys: u64,
     _ram_size: u64,
-    pool_host: *mut u8,
+    _pool_host: *mut u8,
     pool_pa: u64,
     pool_size: u64,
     log: LogFn,
@@ -872,7 +849,7 @@ pub fn open_ipc(
             return Err(format!("spawn {}: {e}", exe.display()));
         }
     };
-    let mut conn = IpcConn { fd: cmd[0], pool: Pool::new(pool_size), pool_host: pool_host as usize, pool_pa, pool_fd_off, pool_size, blobs: HashMap::new() };
+    let mut conn = IpcConn { fd: cmd[0], pool_fd_off, pool_size, blobs: HashMap::new() };
     let (rep, _) = conn.call(&OP_GET_CAPSET.to_le_bytes(), None).map_err(|e| format!("GetCapset: {e}"))?;
     ipc_status(&rep).map_err(|e| format!("GetCapset: {e}"))?;
     if rep.len() < 8 {

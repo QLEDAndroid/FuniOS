@@ -94,13 +94,12 @@ Inspected `tools/v27/vn_renderer_darwin.c` (lines 301–520):
 
 ---
 
-## 6. Ordered Fix Sequence
+## 6. Ordered Fix Sequence (Status)
 
-1. **Inspect `9cd47db` logs once** (`build-v27.yml` run `49097217816`) to confirm exact `vkQueueSubmit` / `vkWaitSemaphores` return codes (`VK_TIMEOUT` vs submit error) on Mali-G610.
-2. **Fix the Venus memory & sync contract together:**
-   - Eliminate `ram_fd` vs `dma_buf` split-brain (Option A shadow-sync in `oneios-venus` or Option B guest fd mapping) and remove the `munmap` VA hole in `gpu3d_venus.rs`.
-   - Make `vkr_shm_pool` and any `IpcConn.pool` disjoint.
-   - Fix `vn_renderer_darwin.c` `dw_submit` / `dw_sync_read` / `dw_wait` / `dw_bo_flush` / `dw_bo_invalidate` / capset fields.
-3. **Once `VK_TIMEOUT` clears and `frames > 0` renders:**
+1. **[Implemented — pending device test]** Fix `ram_fd`/`dma_buf` split-brain via Option A shadow-sync in `tools/v27/build-venus-lib.sh` (`vkr_context.c`, `vkr_device_memory.c`, `vkr_queue.c`).
+2. **[Implemented — pending device test]** Remove `IpcConn.pool`, `mmap(MAP_FIXED)`, and `munmap` VA hole in `runtime/xnuhost/src/gpu3d_venus.rs` so `vkr_shm_pool` solely owns `drm-host-pool`.
+3. **[Implemented — pending device test]** Fix `tools/v27/vn_renderer_darwin.c` (`dw_submit`, `dw_sync_read`, `dw_wait`, capset marker) + `tools/v27/build-venus-icd.sh` capset field injection.
+4. **Next (after CI builds finish):** Boot-test BOTH new artifacts on Vivo V27 (`xnuhost` + `oneios-venus` + `vivo-v27-combined.gpuaddon` + `.cdhashes`).
+5. **Once `VK_TIMEOUT` clears and `frames > 0` renders:**
    - Debug silent speaker (`oneios-audio` / `AAudio` routing).
    - Debug black Camera viewfinder (`cameracaptured` / `H9ISP.mediacapture` / `oneios-camera`).

@@ -61,19 +61,18 @@ $log | Select-String "vkQueueSubmit|vkWaitSemaphores|vkWaitForFences|vkGetSemaph
 
 ---
 
-## 4. Current Active Blocker & Audit Findings
+## 4. Current Active Blocker & Implemented Fixes (Pending Device Test)
 
-- **Symptom:** Guest processes (`backboardd[63]`, `cameracaptured[61]`, `iconservicesagen[202]`, `SpringBoard[30]`, etc.) fail Metal init after 10 s with `no-device device: Vulkan(VkResultCode(2))` (`VK_TIMEOUT` in `prime.rs::batch()`), even though `ring=1` fences retire immediately and `SLOW op=` is 0.
-- **Root causes uncovered by [docs/vivo-v27-audit.md](vivo-v27-audit.md):**
-  1. **`ram_fd` vs `dma_buf` split-brain (`gpu3d_venus.rs:728-745` vs `task.rs:77-81`):** iOS guest tasks only map `ram_fd`. `xnuhost`'s `mmap(MAP_FIXED)` over `pool_host` only updates `xnuhost`'s VA, so guest CPU memory (`ram_fd`) and Mali-G610 GPU memory (`dma_buf`) are disconnected.
-  2. **Dual-allocator pool collision + `munmap` hole (`gpu3d_venus.rs:728,761` vs `vkr_context.c:354-396`):** `vkr_shm_pool` (`0..48 MiB`) and `IpcConn.pool` (`2..48 MiB`) overlap, and `conn_destroy_blob` unmaps `pool_host` without restoring `ram_fd`.
-  3. **`vn_renderer_darwin.c` sync/capset bugs:** `dw_submit` sets `s->value` prematurely, `dw_wait` ignores `wait_any`/`sync_values`, `dw_bo_flush`/`invalidate` are no-ops, and `vn_renderer_create_darwin` zeroes capset fields past `caps[0..3]`.
+- **Symptom being resolved:** Guest processes (`backboardd[63]`, `cameracaptured[61]`, `iconservicesagen[202]`, `SpringBoard[30]`, etc.) failed Metal init after 10 s with `no-device device: Vulkan(VkResultCode(2))` (`VK_TIMEOUT` in `prime.rs::batch()`).
+- **Root-cause fixes implemented from [docs/vivo-v27-audit.md](vivo-v27-audit.md) (built in CI, pending on-device test):**
+  1. **Shadow-synced `ram_fd` <-> `dma_buf` (`tools/v27/build-venus-lib.sh`):** Mappable `VkDeviceMemory` blobs export a `vkr_shm_pool` (`ram_fd`) slice (`fd_type == 2`) synced via 3-way page-diff + `DMA_BUF_IOCTL_SYNC` on `vkQueueSubmit` / `vkQueueSubmit2` / `vkr_queue_sync_retire` / `vkWaitSemaphores` / `vkGetSemaphoreCounterValue` / `vkWaitForFences` / `vkGetFenceStatus`.
+  2. **Single `drm-host-pool` allocator (`runtime/xnuhost/src/gpu3d_venus.rs`):** Removed `IpcConn.pool`, `mmap(MAP_FIXED)`, and `munmap` over `pool_host` so `vkr_shm_pool` solely owns `drm-host-pool`.
+  3. **`vn_renderer_darwin.c` & `build-venus-icd.sh`:** Fixed `dw_submit` premature `s->value` assignment & cross-ring overwrite, `dw_sync_read` fence polling, `dw_wait` `wait_any`/`sync_values`/deadline handling, and Venus capset field forwarding.
 
 ---
 
 ## 5. Immediate Next Steps & Stage C Roadmap
 
-1. **Test `9cd47db` (`build-v27.yml` run `49097217816`)** via Tab A/Tab B to verify exact `vkQueueSubmit` vs `vkWaitSemaphores` errors.
-2. **Fix the Venus memory & sync contract** per [docs/vivo-v27-audit.md](vivo-v27-audit.md) (resolve `ram_fd`/`dma_buf` split-brain + disjoint pool + `vn_renderer_darwin.c` sync/flush/capset).
-3. **Once `frames > 0` renders:** Debug silent speaker (`oneios-audio` / `AAudio` routing) and black Camera viewfinder (`cameracaptured` / `H9ISP.mediacapture` / `oneios-camera`).
-4. **Stage C Wishlist:** RAM tuning (`7422 MiB` host, `2560 MiB` guest) + safe Android trim, Dynamic Island + `Vivo V27 5G` identity, Vivo FlashCharge wattage bridge, Android ↔ iOS shared storage, and toggleable rootless Jailbreak (`jb=0/1`) + Manager APK.
+1. **Test fresh CI builds on Vivo V27** (deploy BOTH `xnuhost` + `oneios-venus` from `vivo-v27-runtime-arm64.zip` AND `vivo-v27-combined.gpuaddon` + `.cdhashes` from `vivo-v27-mali-metal.zip`) and inspect `xnuhost.log` (`shadow_export`, `shadow_sync`, `vkQueueSubmit`, `vkWaitSemaphores`, `oneios-gpu-report`).
+2. **Once `frames > 0` renders:** Debug silent speaker (`oneios-audio` / `AAudio` routing) and black Camera viewfinder (`cameracaptured` / `H9ISP.mediacapture` / `oneios-camera`).
+3. **Stage C Wishlist:** RAM tuning (`7422 MiB` host, `2560 MiB` guest) + safe Android trim, Dynamic Island + `Vivo V27 5G` identity, Vivo FlashCharge wattage bridge, Android ↔ iOS shared storage, and toggleable rootless Jailbreak (`jb=0/1`) + Manager APK.

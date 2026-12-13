@@ -105,6 +105,67 @@ const char *os_get_option(const char *name) {
 }
 EOF
 
+python3 - "$V/src/venus/vkr_context.c" <<'PYEOF'
+import sys
+from pathlib import Path
+
+p = Path(sys.argv[1])
+txt = p.read_text()
+if "oneios: vkr_shm_pool_ext" not in txt:
+    old_pool_end = """   mtx_unlock(&vkr_shm_pool.mutex);
+   return true;
+}
+
+static bool
+vkr_context_create_resource_from_shm("""
+    new_pool_end = """   mtx_unlock(&vkr_shm_pool.mutex);
+   return true;
+}
+
+/* oneios: vkr_shm_pool_ext */
+void *
+vkr_shm_pool_alloc_ext(uint64_t size,
+                       uint64_t *out_off,
+                       int *out_fd,
+                       uint64_t *out_fd_offset)
+{
+   uint64_t off = 0;
+   void *ptr = vkr_shm_pool_alloc(size, &off);
+   if (!ptr)
+      return NULL;
+   if (out_off)
+      *out_off = off;
+   if (out_fd)
+      *out_fd = vkr_shm_pool.fd;
+   if (out_fd_offset)
+      *out_fd_offset = vkr_shm_pool.fd_offset;
+   return ptr;
+}
+
+bool
+vkr_shm_pool_free_ext(void *ptr, uint64_t size)
+{
+   return vkr_shm_pool_free(ptr, size);
+}
+
+static bool
+vkr_context_create_resource_from_shm("""
+    assert old_pool_end in txt, "vkr_context.c vkr_shm_pool_free anchor not found"
+    txt = txt.replace(old_pool_end, new_pool_end, 1)
+
+    old_import = """   if (!vkr_context_import_resource_internal(ctx, res_id, blob_size, blob.type, res_fd,
+                                             NULL)) {"""
+    new_import = """   enum virgl_resource_fd_type res_fd_type =
+      (blob.type == VIRGL_RESOURCE_FD_SHM) ? VIRGL_RESOURCE_FD_INVALID : blob.type;
+   if (!vkr_context_import_resource_internal(ctx, res_id, blob_size, res_fd_type, res_fd,
+                                             NULL)) {"""
+    assert old_import in txt, "vkr_context.c device_memory import anchor not found"
+    txt = txt.replace(old_import, new_import, 1)
+
+    p.write_text(txt)
+    print("Patched vkr_context.c for vkr_shm_pool_alloc_ext and shadow resource ownership")
+PYEOF
+
 python3 - "$V/src/venus/vkr_device_memory.c" <<'PYEOF'
 import sys
 from pathlib import Path
@@ -143,7 +204,17 @@ vkr_gbm_get_fd_info_from_allocation_info(UNUSED struct vkr_physical_device *phys
     new = """#elif defined(__ANDROID__)
 #include <fcntl.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <unistd.h>
+#include "vkr_device.h"
+
+extern void *
+vkr_shm_pool_alloc_ext(uint64_t size,
+                       uint64_t *out_off,
+                       int *out_fd,
+                       uint64_t *out_fd_offset);
+extern bool
+vkr_shm_pool_free_ext(void *ptr, uint64_t size);
 
 struct oneios_dma_heap_alloc {
    uint64_t len;
@@ -153,22 +224,82 @@ struct oneios_dma_heap_alloc {
 };
 #define ONEIOS_DMA_HEAP_IOCTL_ALLOC _IOWR('H', 0x0, struct oneios_dma_heap_alloc)
 
+struct oneios_dma_buf_sync {
+   uint64_t flags;
+};
+#define ONEIOS_DMA_BUF_IOCTL_SYNC _IOW('b', 0, struct oneios_dma_buf_sync)
+#define ONEIOS_DMA_BUF_SYNC_READ  (1ULL << 0)
+#define ONEIOS_DMA_BUF_SYNC_WRITE (2ULL << 0)
+#define ONEIOS_DMA_BUF_SYNC_RW    (ONEIOS_DMA_BUF_SYNC_READ | ONEIOS_DMA_BUF_SYNC_WRITE)
+#define ONEIOS_DMA_BUF_SYNC_START (0ULL << 2)
+#define ONEIOS_DMA_BUF_SYNC_END   (1ULL << 2)
+
+static inline void
+oneios_dma_buf_sync(int fd, uint64_t flags)
+{
+   if (fd < 0)
+      return;
+   struct oneios_dma_buf_sync sync = { .flags = flags };
+   (void)ioctl(fd, ONEIOS_DMA_BUF_IOCTL_SYNC, &sync);
+}
+
+struct oneios_dma_bo {
+   int base_fd;
+   uint64_t size;
+   struct vkr_device *dev;
+   int dma_fd;
+   uint8_t *dma_ptr;
+   uint8_t *shadow_ptr;
+   uint8_t *last_ptr;
+   struct list_head link;
+   bool in_list;
+};
+
+static mtx_t oneios_shadow_mutex;
+static struct list_head oneios_shadow_list;
+static once_flag oneios_shadow_once = ONCE_FLAG_INIT;
+
+static void
+oneios_shadow_once_init(void)
+{
+   mtx_init(&oneios_shadow_mutex, mtx_plain);
+   list_inithead(&oneios_shadow_list);
+}
+
 static inline int
 vkr_gbm_bo_get_fd(void *gbm_bo)
 {
-   int base_fd = (int)(intptr_t)gbm_bo - 1;
-   if (base_fd < 0)
+   struct oneios_dma_bo *bo = gbm_bo;
+   if (!bo || bo->base_fd < 0)
       return -EBADF;
-   int dup_fd = os_dupfd_cloexec(base_fd);
+   int dup_fd = os_dupfd_cloexec(bo->base_fd);
    return dup_fd < 0 ? -errno : dup_fd;
 }
 
 static inline void
 vkr_gbm_bo_destroy(void *gbm_bo)
 {
-   int base_fd = (int)(intptr_t)gbm_bo - 1;
-   if (base_fd >= 0)
-      close(base_fd);
+   struct oneios_dma_bo *bo = gbm_bo;
+   if (!bo)
+      return;
+   call_once(&oneios_shadow_once, oneios_shadow_once_init);
+   mtx_lock(&oneios_shadow_mutex);
+   if (bo->in_list) {
+      list_del(&bo->link);
+      bo->in_list = false;
+   }
+   mtx_unlock(&oneios_shadow_mutex);
+
+   if (bo->dma_ptr && bo->dma_ptr != MAP_FAILED)
+      munmap(bo->dma_ptr, bo->size);
+   if (bo->dma_fd >= 0)
+      close(bo->dma_fd);
+   free(bo->last_ptr);
+   if (bo->shadow_ptr)
+      vkr_shm_pool_free_ext(bo->shadow_ptr, bo->size);
+   if (bo->base_fd >= 0)
+      close(bo->base_fd);
+   free(bo);
 }
 
 static inline VkResult
@@ -210,7 +341,17 @@ vkr_gbm_get_fd_info_from_allocation_info(UNUSED struct vkr_physical_device *phys
       return err == EMFILE ? VK_ERROR_TOO_MANY_OBJECTS : VK_ERROR_OUT_OF_HOST_MEMORY;
    }
 
-   *out_gbm_bo = (void *)(intptr_t)(base_fd + 1);
+   struct oneios_dma_bo *bo = calloc(1, sizeof(*bo));
+   if (!bo) {
+      close(import_fd);
+      close(base_fd);
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
+   bo->base_fd = base_fd;
+   bo->dma_fd = -1;
+   bo->size = size;
+
+   *out_gbm_bo = bo;
    *out_fd_info = (VkImportMemoryFdInfoKHR){
       .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
       .pNext = alloc_info->pNext,
@@ -218,6 +359,180 @@ vkr_gbm_get_fd_info_from_allocation_info(UNUSED struct vkr_physical_device *phys
       .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
    };
    return VK_SUCCESS;
+}
+
+static bool
+oneios_dma_bo_export_shadow(struct vkr_device *dev,
+                            void *gbm_bo,
+                            uint64_t blob_size,
+                            struct virgl_context_blob *out_blob)
+{
+   struct oneios_dma_bo *bo = gbm_bo;
+   if (!bo || bo->base_fd < 0 || bo->size < blob_size)
+      return false;
+
+   uint64_t shadow_off = 0;
+   int pool_fd = -1;
+   uint64_t pool_fd_off = 0;
+   uint8_t *shadow_ptr = vkr_shm_pool_alloc_ext(bo->size, &shadow_off, &pool_fd, &pool_fd_off);
+   if (!shadow_ptr) {
+      vkr_log("oneios: shadow pool exhausted size=%llu", (unsigned long long)bo->size);
+      return false;
+   }
+
+   int dup_pool_fd = fcntl(pool_fd, F_DUPFD_CLOEXEC, 0);
+   if (dup_pool_fd < 0) {
+      vkr_shm_pool_free_ext(shadow_ptr, bo->size);
+      return false;
+   }
+
+   int dma_fd = os_dupfd_cloexec(bo->base_fd);
+   if (dma_fd < 0) {
+      close(dup_pool_fd);
+      vkr_shm_pool_free_ext(shadow_ptr, bo->size);
+      return false;
+   }
+
+   uint8_t *dma_ptr = mmap(NULL, bo->size, PROT_READ | PROT_WRITE, MAP_SHARED, dma_fd, 0);
+   if (dma_ptr == MAP_FAILED) {
+      close(dma_fd);
+      close(dup_pool_fd);
+      vkr_shm_pool_free_ext(shadow_ptr, bo->size);
+      return false;
+   }
+
+   uint8_t *last_ptr = calloc(1, bo->size);
+   if (!last_ptr) {
+      munmap(dma_ptr, bo->size);
+      close(dma_fd);
+      close(dup_pool_fd);
+      vkr_shm_pool_free_ext(shadow_ptr, bo->size);
+      return false;
+   }
+
+   memset(shadow_ptr, 0, bo->size);
+   oneios_dma_buf_sync(dma_fd, ONEIOS_DMA_BUF_SYNC_START | ONEIOS_DMA_BUF_SYNC_WRITE);
+   memset(dma_ptr, 0, bo->size);
+   oneios_dma_buf_sync(dma_fd, ONEIOS_DMA_BUF_SYNC_END | ONEIOS_DMA_BUF_SYNC_WRITE);
+
+   call_once(&oneios_shadow_once, oneios_shadow_once_init);
+   mtx_lock(&oneios_shadow_mutex);
+   bo->dev = dev;
+   bo->dma_fd = dma_fd;
+   bo->dma_ptr = dma_ptr;
+   bo->shadow_ptr = shadow_ptr;
+   bo->last_ptr = last_ptr;
+   if (!bo->in_list) {
+      list_addtail(&bo->link, &oneios_shadow_list);
+      bo->in_list = true;
+   }
+   mtx_unlock(&oneios_shadow_mutex);
+
+   static _Atomic uint32_t export_logs = 0;
+   if (atomic_fetch_add_explicit(&export_logs, 1, memory_order_relaxed) < 16) {
+      vkr_log("oneios: shadow_export dev=%p size=%llu off=0x%llx",
+              (void *)dev, (unsigned long long)bo->size, (unsigned long long)shadow_off);
+   }
+
+   *out_blob = (struct virgl_context_blob){
+      .type = VIRGL_RESOURCE_FD_SHM,
+      .u.fd = dup_pool_fd,
+      .map_info = VIRGL_RENDERER_MAP_CACHE_CACHED,
+      .map_ptr = shadow_ptr,
+      .fd_offset = pool_fd_off + shadow_off,
+   };
+   return true;
+}
+
+void
+oneios_shadow_sync_to_gpu(struct vkr_device *dev)
+{
+   if (!dev)
+      return;
+   call_once(&oneios_shadow_once, oneios_shadow_once_init);
+
+   uint64_t dirty_pages = 0;
+   mtx_lock(&oneios_shadow_mutex);
+   list_for_each_entry (struct oneios_dma_bo, bo, &oneios_shadow_list, link) {
+      if (bo->dev != dev || !bo->shadow_ptr || !bo->dma_ptr || !bo->last_ptr)
+         continue;
+      bool bo_dirty = false;
+      for (uint64_t off = 0; off < bo->size; off += 4096) {
+         const uint8_t *s_page = bo->shadow_ptr + off;
+         uint8_t *l_page = bo->last_ptr + off;
+         if (memcmp(s_page, l_page, 4096) == 0)
+            continue;
+         if (!bo_dirty) {
+            oneios_dma_buf_sync(bo->dma_fd, ONEIOS_DMA_BUF_SYNC_START | ONEIOS_DMA_BUF_SYNC_WRITE);
+            bo_dirty = true;
+         }
+         const uint64_t *s = (const uint64_t *)s_page;
+         uint64_t *l = (uint64_t *)l_page;
+         uint64_t *d = (uint64_t *)(bo->dma_ptr + off);
+         for (size_t i = 0; i < 4096 / sizeof(uint64_t); i++) {
+            uint64_t sv = s[i];
+            if (sv != l[i]) {
+               d[i] = sv;
+               l[i] = sv;
+            }
+         }
+         dirty_pages++;
+      }
+      if (bo_dirty)
+         oneios_dma_buf_sync(bo->dma_fd, ONEIOS_DMA_BUF_SYNC_END | ONEIOS_DMA_BUF_SYNC_WRITE);
+   }
+   mtx_unlock(&oneios_shadow_mutex);
+
+   if (dirty_pages) {
+      static _Atomic uint32_t to_logs = 0;
+      if (atomic_fetch_add_explicit(&to_logs, 1, memory_order_relaxed) < 12) {
+         vkr_log("oneios: shadow_sync to_gpu dev=%p dirty_pages=%llu",
+                 (void *)dev, (unsigned long long)dirty_pages);
+      }
+   }
+}
+
+void
+oneios_shadow_sync_from_gpu(struct vkr_device *dev)
+{
+   if (!dev)
+      return;
+   call_once(&oneios_shadow_once, oneios_shadow_once_init);
+
+   uint64_t dirty_pages = 0;
+   mtx_lock(&oneios_shadow_mutex);
+   list_for_each_entry (struct oneios_dma_bo, bo, &oneios_shadow_list, link) {
+      if (bo->dev != dev || !bo->shadow_ptr || !bo->dma_ptr || !bo->last_ptr)
+         continue;
+      oneios_dma_buf_sync(bo->dma_fd, ONEIOS_DMA_BUF_SYNC_START | ONEIOS_DMA_BUF_SYNC_READ);
+      for (uint64_t off = 0; off < bo->size; off += 4096) {
+         const uint8_t *d_page = bo->dma_ptr + off;
+         uint8_t *l_page = bo->last_ptr + off;
+         if (memcmp(d_page, l_page, 4096) == 0)
+            continue;
+         const uint64_t *d = (const uint64_t *)d_page;
+         uint64_t *l = (uint64_t *)l_page;
+         uint64_t *s = (uint64_t *)(bo->shadow_ptr + off);
+         for (size_t i = 0; i < 4096 / sizeof(uint64_t); i++) {
+            uint64_t dv = d[i];
+            if (dv != l[i]) {
+               s[i] = dv;
+               l[i] = dv;
+            }
+         }
+         dirty_pages++;
+      }
+      oneios_dma_buf_sync(bo->dma_fd, ONEIOS_DMA_BUF_SYNC_END | ONEIOS_DMA_BUF_SYNC_READ);
+   }
+   mtx_unlock(&oneios_shadow_mutex);
+
+   if (dirty_pages) {
+      static _Atomic uint32_t from_logs = 0;
+      if (atomic_fetch_add_explicit(&from_logs, 1, memory_order_relaxed) < 12) {
+         vkr_log("oneios: shadow_sync from_gpu dev=%p dirty_pages=%llu",
+                 (void *)dev, (unsigned long long)dirty_pages);
+      }
+   }
 }
 
 #else
@@ -249,8 +564,40 @@ vkr_gbm_get_fd_info_from_allocation_info(UNUSED struct vkr_physical_device *phys
 
 #endif /* ENABLE_GBM_ALLOCATION */"""
     assert old in txt, "vkr_device_memory.c #else block not found"
-    p.write_text(txt.replace(old, new, 1))
-    print("Patched vkr_device_memory.c for Android dma_heap")
+    txt = txt.replace(old, new, 1)
+
+    old_export = """   if (mem->mtl_shm && mem->mtl_shm->shm_fd >= 0) {
+      mem->exported = true;
+      *out_blob = (struct virgl_context_blob){
+         .type = VIRGL_RESOURCE_FD_SHM,
+         .u.fd = os_dupfd_cloexec(mem->mtl_shm->shm_fd),
+         .map_info = map_info,
+      };
+      return out_blob->u.fd >= 0;
+   }"""
+    new_export = """   if (mem->mtl_shm && mem->mtl_shm->shm_fd >= 0) {
+      mem->exported = true;
+      *out_blob = (struct virgl_context_blob){
+         .type = VIRGL_RESOURCE_FD_SHM,
+         .u.fd = os_dupfd_cloexec(mem->mtl_shm->shm_fd),
+         .map_info = map_info,
+      };
+      return out_blob->u.fd >= 0;
+   }
+
+#ifdef __ANDROID__
+   if ((blob_flags & VIRGL_RENDERER_BLOB_FLAG_USE_MAPPABLE) && mem->gbm_bo) {
+      if (!oneios_dma_bo_export_shadow(mem->device, mem->gbm_bo, blob_size, out_blob))
+         return false;
+      mem->exported = true;
+      return true;
+   }
+#endif"""
+    assert old_export in txt, "vkr_device_memory.c export hook not found"
+    txt = txt.replace(old_export, new_export, 1)
+
+    p.write_text(txt)
+    print("Patched vkr_device_memory.c for Android dma_heap + shadow sync")
 PYEOF
 
 python3 - "$V/src/venus/vkr_queue.c" <<'PYEOF'
@@ -261,6 +608,28 @@ p = Path(sys.argv[1])
 txt = p.read_text()
 if "oneios: vkr_queue debug" not in txt:
     replacements = [
+        (
+            """static inline void
+vkr_queue_sync_retire(struct vkr_queue *queue, struct vkr_queue_sync *sync)
+{
+   TRACE_FUNC();
+   queue->context->retire_fence(queue->context->ctx_id, sync->ring_idx, sync->fence_id);
+   vkr_device_free_queue_sync(queue->device, sync);
+}""",
+            """extern void
+oneios_shadow_sync_to_gpu(struct vkr_device *dev);
+extern void
+oneios_shadow_sync_from_gpu(struct vkr_device *dev);
+
+static inline void
+vkr_queue_sync_retire(struct vkr_queue *queue, struct vkr_queue_sync *sync)
+{
+   TRACE_FUNC();
+   oneios_shadow_sync_from_gpu(queue->device);
+   queue->context->retire_fence(queue->context->ctx_id, sync->ring_idx, sync->fence_id);
+   vkr_device_free_queue_sync(queue->device, sync);
+}""",
+        ),
         (
             """static void
 vkr_dispatch_vkQueueSubmit(UNUSED struct vn_dispatch_context *dispatch,
@@ -289,6 +658,7 @@ vkr_dispatch_vkQueueSubmit(struct vn_dispatch_context *dispatch,
 
    vn_replace_vkQueueSubmit_args_handle(args);
 
+   oneios_shadow_sync_to_gpu(queue->device);
    mtx_lock(&queue->vk_mutex);
    args->ret =
       vk->QueueSubmit(args->queue, args->submitCount, args->pSubmits, args->fence);
@@ -347,6 +717,7 @@ vkr_dispatch_vkQueueSubmit2(struct vn_dispatch_context *dispatch,
 
    vn_replace_vkQueueSubmit2_args_handle(args);
 
+   oneios_shadow_sync_to_gpu(queue->device);
    mtx_lock(&queue->vk_mutex);
    args->ret =
       vk->QueueSubmit2(args->queue, args->submitCount, args->pSubmits, args->fence);
@@ -369,6 +740,17 @@ vkr_dispatch_vkQueueSubmit2(struct vn_dispatch_context *dispatch,
         ),
         (
             """static void
+vkr_dispatch_vkGetFenceStatus(UNUSED struct vn_dispatch_context *dispatch,
+                              struct vn_command_vkGetFenceStatus *args)
+{
+   struct vkr_device *dev = vkr_device_from_handle(args->device);
+   struct vn_device_proc_table *vk = &dev->proc_table;
+
+   vn_replace_vkGetFenceStatus_args_handle(args);
+   args->ret = vk->GetFenceStatus(args->device, args->fence);
+}
+
+static void
 vkr_dispatch_vkWaitForFences(UNUSED struct vn_dispatch_context *dispatch,
                              struct vn_command_vkWaitForFences *args)
 {
@@ -380,6 +762,19 @@ vkr_dispatch_vkWaitForFences(UNUSED struct vn_dispatch_context *dispatch,
                                  args->waitAll, args->timeout);
 }""",
             """static void
+vkr_dispatch_vkGetFenceStatus(UNUSED struct vn_dispatch_context *dispatch,
+                              struct vn_command_vkGetFenceStatus *args)
+{
+   struct vkr_device *dev = vkr_device_from_handle(args->device);
+   struct vn_device_proc_table *vk = &dev->proc_table;
+
+   vn_replace_vkGetFenceStatus_args_handle(args);
+   args->ret = vk->GetFenceStatus(args->device, args->fence);
+   if (args->ret == VK_SUCCESS)
+      oneios_shadow_sync_from_gpu(dev);
+}
+
+static void
 vkr_dispatch_vkWaitForFences(struct vn_dispatch_context *dispatch,
                              struct vn_command_vkWaitForFences *args)
 {
@@ -390,6 +785,8 @@ vkr_dispatch_vkWaitForFences(struct vn_dispatch_context *dispatch,
    vn_replace_vkWaitForFences_args_handle(args);
    args->ret = vk->WaitForFences(args->device, args->fenceCount, args->pFences,
                                  args->waitAll, args->timeout);
+   if (args->ret == VK_SUCCESS)
+      oneios_shadow_sync_from_gpu(dev);
 
    if (args->ret != VK_SUCCESS) {
       static _Atomic uint32_t wf_err = 0;
@@ -445,6 +842,8 @@ vkr_dispatch_vkGetSemaphoreCounterValue(struct vn_dispatch_context *dispatch,
 
    vn_replace_vkGetSemaphoreCounterValue_args_handle(args);
    args->ret = vk->GetSemaphoreCounterValue(args->device, args->semaphore, args->pValue);
+   if (args->ret == VK_SUCCESS)
+      oneios_shadow_sync_from_gpu(dev);
 
    static _Atomic uint32_t gsc_logs = 0;
    if (args->ret != VK_SUCCESS ||
@@ -465,6 +864,8 @@ vkr_dispatch_vkWaitSemaphores(struct vn_dispatch_context *dispatch,
 
    vn_replace_vkWaitSemaphores_args_handle(args);
    args->ret = vk->WaitSemaphores(args->device, args->pWaitInfo, args->timeout);
+   if (args->ret == VK_SUCCESS)
+      oneios_shadow_sync_from_gpu(dev);
 
    static _Atomic uint32_t ws_err = 0;
    static _Atomic uint32_t ws_ok = 0;

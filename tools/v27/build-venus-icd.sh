@@ -63,7 +63,28 @@ h = h.replace(
     "vn_renderer_create(struct vn_instance *instance,\n                   const VkAllocationCallbacks *alloc,\n                   struct vn_renderer **renderer)\n{\n#ifdef HAVE_LIBDRM",
     body, 1)
 vh.write_text(h)
-print("Patched Mesa virtio/vulkan for Darwin Venus ICD")
+
+import re
+info_m = re.search(r"struct vn_renderer_info\s*\{(.*?)\};", h, re.S)
+extra = []
+if info_m:
+    ibody = info_m.group(1)
+    if re.search(r"\ballow_vk_wait_syncs\b", ibody):
+        extra.append("   if (caps_sz >= 38 * 4) info->allow_vk_wait_syncs = caps[37];")
+    if re.search(r"\bsupports_multiple_timelines\b", ibody):
+        extra.append("   if (caps_sz >= 39 * 4) info->supports_multiple_timelines = caps[38];")
+    if re.search(r"\bhas_guest_vram\b", ibody):
+        extra.append("   if (caps_sz >= 40 * 4) info->has_guest_vram = caps[39];")
+    elif re.search(r"\buse_guest_vram\b", ibody):
+        extra.append("   if (caps_sz >= 40 * 4) info->use_guest_vram = caps[39];")
+    if re.search(r"\bsupports_blob_id_0\b", ibody):
+        extra.append("   if (caps_sz >= 5 * 4) info->supports_blob_id_0 = caps[4];")
+
+dar_p = root / "src/virtio/vulkan/vn_renderer_darwin.c"
+dar_s = dar_p.read_text()
+assert "/* ONEIOS_CAPSET_EXTRA */" in dar_s, "ONEIOS_CAPSET_EXTRA marker missing"
+dar_p.write_text(dar_s.replace("/* ONEIOS_CAPSET_EXTRA */", "\n".join(extra) if extra else "/* no extra capset fields */", 1))
+print("Patched Mesa virtio/vulkan for Darwin Venus ICD; capset fields:", extra)
 PY
 
 SDK="$(xcrun --sdk iphoneos --show-sdk-path)"

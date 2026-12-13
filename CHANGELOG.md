@@ -6,13 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+- `tools/v27/build-venus-lib.sh` (`vkr_context.c`, `vkr_device_memory.c`, `vkr_queue.c`): added 3-way page-diff shadow sync (`oneios_shadow_sync_to_gpu` / `oneios_shadow_sync_from_gpu`) between `xnuhost-ram` (`vkr_shm_pool`) and `/dev/dma_heap/system` `dma_buf`s so iOS guest tasks and Mali-G610 share coherent memory through `ram_fd`.
+- `runtime/xnuhost/src/gpu3d_venus.rs`: removed split-brain `mmap(MAP_FIXED)` / `munmap` over `pool_host` and removed `IpcConn.pool` so `vkr_shm_pool` is the single allocator for `drm-host-pool`.
+- `tools/v27/vn_renderer_darwin.c` & `tools/v27/build-venus-icd.sh`: fixed premature `dw_submit` sync value updates, cross-ring fence overwrites, `dw_wait` `wait_any` / `sync_values` handling, `dw_sync_read` fence polling, and capset fields (`allow_vk_wait_syncs`, `supports_multiple_timelines`, `supports_blob_id_0`, `has_guest_vram`).
+
 ### Added
 - Full project architecture and workflow audit in `docs/vivo-v27-audit.md` identifying root causes of repeated debugging loops (`ram_fd` vs `dma_buf` split-brain memory, `drm-host-pool` allocator collision + `munmap` VA hole, and `vn_renderer_darwin.c` sync/capset bugs).
 - `CHANGELOG.md` tracking all Vivo V27 port commits and milestones.
 - `vkr_queue.c` queue/semaphore diagnostic logging in `tools/v27/build-venus-lib.sh` (`9cd47db`) covering `vkQueueSubmit`, `vkQueueSubmit2`, `vkWaitForFences`, `vkGetSemaphoreCounterValue`, `vkWaitSemaphores`, and `vkSignalSemaphore`.
 
 ### Changed
-- Synchronized `docs/vivo-v27.md`, `docs/vivo_v27_context_handoff.md`, `AGENTS.md`, `CLAUDE.md`, and `README.md` to reflect current `2026-12-13` state (`9cd47db`).
+- Synchronized `docs/vivo-v27.md`, `docs/vivo_v27_context_handoff.md`, `AGENTS.md`, `CLAUDE.md`, and `README.md` to reflect current `2026-12-13` state.
 
 ## [2026-12-10] — Venus Pool Expansion, `dma_heap` Allocation & Fence Tracing
 

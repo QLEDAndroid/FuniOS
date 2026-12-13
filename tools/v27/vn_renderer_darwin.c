@@ -36,12 +36,14 @@ enum {
    DW_WAIT_FENCE = 6,
    DW_RESOURCE_INFO = 7,
    DW_GEM_CLOSE = 8,
+   DW_CREATE_BLOB_USER = 9,
 };
 
 enum {
    DW_BLOB_MEM_HOST3D = 2,
    DW_BLOB_MEM_HOST3D_GUEST = 3,
    DW_BLOB_FLAG_MAPPABLE = 1,
+   DW_BLOB_FLAG_CREATE_GUEST_HANDLE = 8,
    DW_EXEC_FENCE = 1,
 };
 
@@ -54,6 +56,10 @@ struct dw_create_blob {
    uint32_t cmd_size, pad;
 };
 struct dw_create_blob_reply { uint32_t handle, resource_id; };
+struct dw_create_blob_user {
+   uint64_t address, size, blob_id;
+   uint32_t blob_flags, cmd_size;
+};
 struct dw_handle { uint32_t handle, pad; };
 struct dw_map_reply { uint64_t address, size; };
 struct dw_execbuffer { uint32_t flags, ring_idx, size, pad; };
@@ -247,9 +253,10 @@ dw_bo_create_from_device_memory(struct vn_renderer *renderer,
    if (!bo)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
 
-   uint32_t bflags = (flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) ? DW_BLOB_FLAG_MAPPABLE : 0;
+   uint32_t bflags = ((flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) ? DW_BLOB_FLAG_MAPPABLE : 0u) |
+                     DW_BLOB_FLAG_CREATE_GUEST_HANDLE;
    uint32_t handle = 0, res_id = 0;
-   if (dw_create_and_map(r, DW_BLOB_MEM_HOST3D, bflags, size, mem_id,
+   if (dw_create_and_map(r, DW_BLOB_MEM_HOST3D_GUEST, bflags, size, mem_id,
                          batch ? batch->cs_data : NULL,
                          batch ? batch->cs_size : 0,
                          &handle, &res_id, NULL, NULL) != 0) {
@@ -261,6 +268,47 @@ dw_bo_create_from_device_memory(struct vn_renderer *renderer,
    bo->base.res_id = res_id;
    bo->handle = handle;
    bo->size = size;
+   *out_bo = &bo->base;
+   return VK_SUCCESS;
+}
+
+VkResult
+vn_renderer_darwin_bo_create_from_host_pointer(struct vn_renderer *renderer,
+                                               VkDeviceSize size,
+                                               vn_object_id mem_id,
+                                               void *host_ptr,
+                                               struct vn_renderer_bo **out_bo)
+{
+   struct dw_renderer *r = (struct dw_renderer *)renderer;
+   if (!host_ptr || (((uintptr_t)host_ptr) & 4095ull) != 0 || size == 0)
+      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+
+   uint64_t blob_size = ((uint64_t)size + 4095ull) & ~4095ull;
+   struct dw_bo *bo = calloc(1, sizeof(*bo));
+   if (!bo)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+
+   struct dw_create_blob_user req = {
+      .address = (uintptr_t)host_ptr,
+      .size = blob_size,
+      .blob_id = mem_id,
+      .blob_flags = DW_BLOB_FLAG_MAPPABLE | DW_BLOB_FLAG_CREATE_GUEST_HANDLE,
+      .cmd_size = 0,
+   };
+   struct dw_create_blob_reply rep = { 0 };
+   size_t rep_sz = sizeof(rep);
+   if (dw_call(r, DW_CREATE_BLOB_USER, &req, sizeof(req), NULL, 0, &rep, &rep_sz) != KERN_SUCCESS ||
+       rep_sz < sizeof(rep) || !rep.handle || !rep.resource_id) {
+      free(bo);
+      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+   }
+
+   bo->base.refcount = VN_REFCOUNT_INIT(1);
+   bo->base.res_id = rep.resource_id;
+   bo->base.mmap_ptr = host_ptr;
+   bo->base.mmap_size = (size_t)blob_size;
+   bo->handle = rep.handle;
+   bo->size = blob_size;
    *out_bo = &bo->base;
    return VK_SUCCESS;
 }
@@ -401,15 +449,18 @@ dw_submit(struct vn_renderer *renderer, const struct vn_renderer_submit_batch *b
    }
 
    bool want_fence = batch->sync_count > 0;
+   static const uint32_t nop_cmd = 0x4E4F5030u;
+   const void *cs_data = batch->cs_size ? batch->cs_data : &nop_cmd;
+   size_t cs_size = batch->cs_size ? batch->cs_size : sizeof(nop_cmd);
    struct dw_execbuffer req = {
       .flags = want_fence ? DW_EXEC_FENCE : 0,
       .ring_idx = batch->ring_idx,
-      .size = (uint32_t)batch->cs_size,
+      .size = (uint32_t)cs_size,
       .pad = 0,
    };
    struct dw_execbuffer_reply rep = { 0 };
    size_t rep_sz = sizeof(rep);
-   if (dw_call(r, DW_EXECBUFFER, &req, sizeof(req), batch->cs_data, batch->cs_size,
+   if (dw_call(r, DW_EXECBUFFER, &req, sizeof(req), cs_data, cs_size,
                &rep, &rep_sz) != KERN_SUCCESS)
       return VK_ERROR_DEVICE_LOST;
 

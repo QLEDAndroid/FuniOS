@@ -23,6 +23,7 @@ const OP_CREATE_RES: u32 = 6;
 const OP_IMPORT_RES: u32 = 7;
 const OP_DESTROY_RES: u32 = 8;
 const OP_SHUTDOWN: u32 = 9;
+const OP_CREATE_GUEST_RES: u32 = 10;
 
 /// One message at most; a guest's command stream is far smaller.
 const IPC_MAX: usize = 256 << 10;
@@ -81,6 +82,15 @@ unsafe extern "C" {
         fd_type: i32,
         fd: i32,
         size: u64,
+    ) -> bool;
+    fn vkr_renderer_create_guest_resource(
+        ctx_id: u32,
+        res_id: u32,
+        blob_id: u64,
+        blob_size: u64,
+        blob_flags: u32,
+        entries: *const u8,
+        entry_count: u32,
     ) -> bool;
     fn vkr_renderer_destroy_resource(ctx_id: u32, res_id: u32);
 }
@@ -323,6 +333,41 @@ fn handle(op: u32, req: &[u8], fds: &[i32]) -> (Vec<u8>, Option<i32>) {
                 unsafe { vkr_renderer_destroy_resource(u32_at(req, 4), u32_at(req, 8)) };
             }
         }
+        OP_CREATE_GUEST_RES => {
+            if req.len() < 36 {
+                status = libc::EINVAL;
+            } else {
+                let ctx = u32_at(req, 4);
+                let res = u32_at(req, 8);
+                let blob_id = u64_at(req, 12);
+                let size = u64_at(req, 20);
+                let flags = u32_at(req, 28);
+                let count = u32_at(req, 32) as usize;
+                let need = count.checked_mul(16).and_then(|n| 36usize.checked_add(n));
+                if need.is_none_or(|n| req.len() < n) {
+                    status = libc::EINVAL;
+                } else {
+                    let ok = unsafe {
+                        vkr_renderer_create_guest_resource(
+                            ctx,
+                            res,
+                            blob_id,
+                            size,
+                            flags,
+                            req[36..].as_ptr(),
+                            count as u32,
+                        )
+                    };
+                    static LOG_CNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    if !ok || LOG_CNT.fetch_add(1, Ordering::Relaxed) < 24 {
+                        eprintln!(
+                            "oneios-venus: CREATE_GUEST_RES ctx={ctx} res={res} blob_id={blob_id} size={size} segs={count} ok={ok}"
+                        );
+                    }
+                    status = if ok { 0 } else { libc::EIO };
+                }
+            }
+        }
         OP_SHUTDOWN => {}
         _ => status = libc::ENOSYS,
     }
@@ -347,29 +392,51 @@ fn serve() -> Result<(), String> {
         unsafe { std::env::set_var("ANDROID_EMU_VK_LOADER_PATH", "/system/lib64/libvulkan.so") };
     }
 
-    if std::env::var_os("VENUS_POOL_HOST_VA").is_none() {
-        if let (Some(fd), Some(off), Some(sz)) = (
-            std::env::var("VENUS_POOL_FD").ok().and_then(|v| v.parse::<i32>().ok()),
-            std::env::var("VENUS_POOL_FD_OFFSET").ok().and_then(|v| v.parse::<u64>().ok()),
-            std::env::var("VENUS_POOL_SIZE").ok().and_then(|v| v.parse::<u64>().ok()),
-        ) {
-            if fd >= 0 && sz > 0 {
-                let p = unsafe {
-                    libc::mmap(
-                        std::ptr::null_mut(),
-                        sz as usize,
-                        libc::PROT_READ | libc::PROT_WRITE,
-                        libc::MAP_SHARED,
-                        fd,
-                        off as libc::off_t,
-                    )
-                };
-                if p != libc::MAP_FAILED {
-                    unsafe { std::env::set_var("VENUS_POOL_HOST_VA", format!("0x{:x}", p as usize)) };
-                    eprintln!("oneios-venus: mapped VENUS_POOL_FD={fd} off=0x{off:x} size=0x{sz:x} at {p:p}");
-                } else {
-                    eprintln!("oneios-venus: mmap VENUS_POOL_FD failed: {}", std::io::Error::last_os_error());
+    if let Some(fd) = std::env::var("VENUS_POOL_FD").ok().and_then(|v| v.parse::<i32>().ok()) {
+        let off = std::env::var("VENUS_POOL_FD_OFFSET").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        let pool_sz = std::env::var("VENUS_POOL_SIZE").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        let ram_sz = std::env::var("VENUS_RAM_SIZE").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        if fd >= 0 && ram_sz > 0 {
+            let p = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    ram_sz as usize,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    fd,
+                    0,
+                )
+            };
+            if p != libc::MAP_FAILED {
+                let base = p as usize;
+                unsafe {
+                    std::env::set_var("VENUS_RAM_HOST_VA", format!("0x{base:x}"));
+                    if pool_sz > 0 && off.saturating_add(pool_sz) <= ram_sz {
+                        std::env::set_var("VENUS_POOL_HOST_VA", format!("0x{:x}", base + off as usize));
+                    }
                 }
+                eprintln!(
+                    "oneios-venus: mapped RAM fd={fd} ram_size=0x{ram_sz:x} at {p:p} (pool off=0x{off:x} size=0x{pool_sz:x})"
+                );
+            } else {
+                eprintln!("oneios-venus: mmap RAM VENUS_POOL_FD failed: {}", std::io::Error::last_os_error());
+            }
+        } else if fd >= 0 && pool_sz > 0 && std::env::var_os("VENUS_POOL_HOST_VA").is_none() {
+            let p = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    pool_sz as usize,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    fd,
+                    off as libc::off_t,
+                )
+            };
+            if p != libc::MAP_FAILED {
+                unsafe { std::env::set_var("VENUS_POOL_HOST_VA", format!("0x{:x}", p as usize)) };
+                eprintln!("oneios-venus: mapped VENUS_POOL_FD={fd} off=0x{off:x} size=0x{pool_sz:x} at {p:p}");
+            } else {
+                eprintln!("oneios-venus: mmap VENUS_POOL_FD failed: {}", std::io::Error::last_os_error());
             }
         }
     }

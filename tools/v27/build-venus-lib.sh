@@ -162,8 +162,86 @@ vkr_context_create_resource_from_shm("""
     assert old_import in txt, "vkr_context.c device_memory import anchor not found"
     txt = txt.replace(old_import, new_import, 1)
 
+    old_create = """bool
+vkr_context_create_resource(struct vkr_context *ctx,
+                            uint32_t res_id,
+                            uint64_t blob_id,
+                            uint64_t blob_size,
+                            uint32_t blob_flags,
+                            struct virgl_context_blob *out_blob)"""
+    new_create = """extern bool
+oneios_guest_bo_attach_mem(uint32_t ctx_id,
+                           uint32_t res_id,
+                           struct vkr_device_memory *mem,
+                           uint64_t blob_size,
+                           const void *entries,
+                           uint32_t entry_count);
+extern int
+oneios_guest_bo_create_external(uint32_t ctx_id,
+                                uint32_t res_id,
+                                uint64_t blob_size,
+                                const void *entries,
+                                uint32_t entry_count);
+extern void
+oneios_guest_bo_detach(uint32_t ctx_id, uint32_t res_id);
+
+bool
+vkr_context_create_guest_resource(struct vkr_context *ctx,
+                                  uint32_t res_id,
+                                  uint64_t blob_id,
+                                  uint64_t blob_size,
+                                  UNUSED uint32_t blob_flags,
+                                  const void *entries,
+                                  uint32_t entry_count)
+{
+   if (vkr_context_get_resource(ctx, res_id))
+      return false;
+
+   struct vkr_device_memory *mem = blob_id ? vkr_context_get_object(ctx, blob_id) : NULL;
+   if (mem && mem->base.type == VK_OBJECT_TYPE_DEVICE_MEMORY) {
+      if (mem->exported)
+         return false;
+      if (!oneios_guest_bo_attach_mem(ctx->ctx_id, res_id, mem, blob_size, entries, entry_count))
+         return false;
+      if (!vkr_context_import_resource_internal(ctx, res_id, blob_size,
+                                                VIRGL_RESOURCE_FD_INVALID, -1, NULL)) {
+         oneios_guest_bo_detach(ctx->ctx_id, res_id);
+         return false;
+      }
+      mem->exported = true;
+      return true;
+   }
+
+   int dmabuf_fd = oneios_guest_bo_create_external(ctx->ctx_id, res_id, blob_size,
+                                                   entries, entry_count);
+   if (dmabuf_fd < 0)
+      return false;
+
+   const size_t page_size = (size_t)getpagesize();
+   uint64_t aligned_size = (blob_size + page_size - 1) & ~(uint64_t)(page_size - 1);
+   if (aligned_size < page_size)
+      aligned_size = page_size;
+   if (!vkr_context_import_resource_internal(ctx, res_id, aligned_size,
+                                             VIRGL_RESOURCE_FD_DMABUF, dmabuf_fd, NULL)) {
+      close(dmabuf_fd);
+      oneios_guest_bo_detach(ctx->ctx_id, res_id);
+      return false;
+   }
+   return true;
+}
+
+bool
+vkr_context_create_resource(struct vkr_context *ctx,
+                            uint32_t res_id,
+                            uint64_t blob_id,
+                            uint64_t blob_size,
+                            uint32_t blob_flags,
+                            struct virgl_context_blob *out_blob)"""
+    assert old_create in txt, "vkr_context.c vkr_context_create_resource anchor not found"
+    txt = txt.replace(old_create, new_create, 1)
+
     p.write_text(txt)
-    print("Patched vkr_context.c for vkr_shm_pool_alloc_ext and shadow resource ownership")
+    print("Patched vkr_context.c for vkr_shm_pool_alloc_ext and guest-RAM resources")
 PYEOF
 
 python3 - "$V/src/venus/vkr_device_memory.c" <<'PYEOF'
@@ -243,6 +321,65 @@ oneios_dma_buf_sync(int fd, uint64_t flags)
    (void)ioctl(fd, ONEIOS_DMA_BUF_IOCTL_SYNC, &sync);
 }
 
+struct oneios_guest_seg {
+   uint64_t ram_off;
+   uint32_t len;
+   uint32_t pad;
+};
+
+static uint8_t *oneios_ram_ptr = NULL;
+static uint64_t oneios_ram_sz = 0;
+static once_flag oneios_ram_once = ONCE_FLAG_INIT;
+
+static void
+oneios_ram_init_once(void)
+{
+   const char *va_str = getenv("VENUS_RAM_HOST_VA");
+   const char *sz_str = getenv("VENUS_RAM_SIZE");
+   if (va_str && sz_str) {
+      uint8_t *p = (uint8_t *)(uintptr_t)strtoull(va_str, NULL, 0);
+      uint64_t sz = strtoull(sz_str, NULL, 0);
+      if (p && sz) {
+         oneios_ram_ptr = p;
+         oneios_ram_sz = sz;
+      }
+   }
+}
+
+static inline uint8_t *
+oneios_get_ram(uint64_t *out_sz)
+{
+   call_once(&oneios_ram_once, oneios_ram_init_once);
+   if (out_sz)
+      *out_sz = oneios_ram_sz;
+   return oneios_ram_ptr;
+}
+
+static int
+oneios_alloc_dma_heap(uint64_t size)
+{
+   static int heap_fd = -1;
+   if (heap_fd < 0) {
+      int fd = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
+      if (fd < 0) {
+         vkr_log("failed to open /dev/dma_heap/system (%s)", strerror(errno));
+         return -1;
+      }
+      heap_fd = fd;
+   }
+   struct oneios_dma_heap_alloc req = {
+      .len = size,
+      .fd = 0,
+      .fd_flags = O_RDWR | O_CLOEXEC,
+      .heap_flags = 0,
+   };
+   if (ioctl(heap_fd, ONEIOS_DMA_HEAP_IOCTL_ALLOC, &req) < 0) {
+      vkr_log("DMA_HEAP_IOCTL_ALLOC(%llu) failed (%s)", (unsigned long long)size, strerror(errno));
+      return -1;
+   }
+   return (int)req.fd;
+}
+
 struct oneios_dma_bo {
    int base_fd;
    uint64_t size;
@@ -251,6 +388,12 @@ struct oneios_dma_bo {
    uint8_t *dma_ptr;
    uint8_t *shadow_ptr;
    uint8_t *last_ptr;
+   struct oneios_guest_seg *entries;
+   uint32_t entry_count;
+   uint32_t ctx_id;
+   uint32_t res_id;
+   int refs;
+   bool guest_alive;
    struct list_head link;
    bool in_list;
 };
@@ -264,6 +407,97 @@ oneios_shadow_once_init(void)
 {
    mtx_init(&oneios_shadow_mutex, mtx_plain);
    list_inithead(&oneios_shadow_list);
+}
+
+static bool
+oneios_validate_segs(uint64_t need_size,
+                     const struct oneios_guest_seg *entries,
+                     uint32_t entry_count,
+                     uint64_t ram_sz)
+{
+   if (!entries || !entry_count || !ram_sz)
+      return false;
+   uint64_t total = 0;
+   for (uint32_t i = 0; i < entry_count; i++) {
+      uint64_t off = entries[i].ram_off;
+      uint32_t len = entries[i].len;
+      if (!len || ((off | (uint64_t)len) & 4095ULL) != 0)
+         return false;
+      if (off > ram_sz || (uint64_t)len > ram_sz - off)
+         return false;
+      total += (uint64_t)len;
+   }
+   return total >= need_size;
+}
+
+static void
+oneios_copy_from_guest_segs(uint8_t *dst,
+                            uint8_t *last_dst,
+                            const uint8_t *ram_base,
+                            const struct oneios_guest_seg *entries,
+                            uint32_t entry_count,
+                            uint64_t size)
+{
+   uint32_t seg = 0;
+   uint32_t seg_pos = 0;
+   for (uint64_t off = 0; off < size; off += 4096) {
+      while (seg < entry_count && seg_pos >= entries[seg].len) {
+         seg_pos -= entries[seg].len;
+         seg++;
+      }
+      if (seg >= entry_count)
+         break;
+      const uint8_t *src = ram_base + entries[seg].ram_off + seg_pos;
+      seg_pos += 4096;
+      memcpy(dst + off, src, 4096);
+      if (last_dst)
+         memcpy(last_dst + off, src, 4096);
+   }
+}
+
+static void
+oneios_copy_to_guest_segs(const uint8_t *src,
+                          uint8_t *last_dst,
+                          uint8_t *ram_base,
+                          const struct oneios_guest_seg *entries,
+                          uint32_t entry_count,
+                          uint64_t size)
+{
+   uint32_t seg = 0;
+   uint32_t seg_pos = 0;
+   for (uint64_t off = 0; off < size; off += 4096) {
+      while (seg < entry_count && seg_pos >= entries[seg].len) {
+         seg_pos -= entries[seg].len;
+         seg++;
+      }
+      if (seg >= entry_count)
+         break;
+      uint8_t *dst = ram_base + entries[seg].ram_off + seg_pos;
+      seg_pos += 4096;
+      memcpy(dst, src + off, 4096);
+      if (last_dst)
+         memcpy(last_dst + off, src + off, 4096);
+   }
+}
+
+static void
+oneios_dma_bo_free_locked(struct oneios_dma_bo *bo)
+{
+   if (bo->in_list) {
+      list_del(&bo->link);
+      bo->in_list = false;
+   }
+   if (bo->dma_ptr && bo->dma_ptr != MAP_FAILED)
+      munmap(bo->dma_ptr, bo->size);
+   if (bo->dma_fd >= 0)
+      close(bo->dma_fd);
+   free(bo->last_ptr);
+   free(bo->entries);
+   if (bo->shadow_ptr)
+      vkr_shm_pool_free_ext(bo->shadow_ptr, bo->size);
+   if (bo->base_fd >= 0)
+      close(bo->base_fd);
+   free(bo);
 }
 
 static inline int
@@ -284,22 +518,11 @@ vkr_gbm_bo_destroy(void *gbm_bo)
       return;
    call_once(&oneios_shadow_once, oneios_shadow_once_init);
    mtx_lock(&oneios_shadow_mutex);
-   if (bo->in_list) {
-      list_del(&bo->link);
-      bo->in_list = false;
-   }
+   bo->dev = NULL;
+   bo->refs--;
+   if (bo->refs <= 0)
+      oneios_dma_bo_free_locked(bo);
    mtx_unlock(&oneios_shadow_mutex);
-
-   if (bo->dma_ptr && bo->dma_ptr != MAP_FAILED)
-      munmap(bo->dma_ptr, bo->size);
-   if (bo->dma_fd >= 0)
-      close(bo->dma_fd);
-   free(bo->last_ptr);
-   if (bo->shadow_ptr)
-      vkr_shm_pool_free_ext(bo->shadow_ptr, bo->size);
-   if (bo->base_fd >= 0)
-      close(bo->base_fd);
-   free(bo);
 }
 
 static inline VkResult
@@ -308,32 +531,14 @@ vkr_gbm_get_fd_info_from_allocation_info(UNUSED struct vkr_physical_device *phys
                                          void **out_gbm_bo,
                                          VkImportMemoryFdInfoKHR *out_fd_info)
 {
-   static int heap_fd = -1;
-   if (heap_fd < 0) {
-      int fd = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
-      if (fd < 0) {
-         vkr_log("failed to open /dev/dma_heap/system (%s)", strerror(errno));
-         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-      }
-      heap_fd = fd;
-   }
-
    uint64_t size = align(alloc_info->allocationSize, (uint64_t)getpagesize());
    if (size < 4096)
       size = 4096;
 
-   struct oneios_dma_heap_alloc req = {
-      .len = size,
-      .fd = 0,
-      .fd_flags = O_RDWR | O_CLOEXEC,
-      .heap_flags = 0,
-   };
-   if (ioctl(heap_fd, ONEIOS_DMA_HEAP_IOCTL_ALLOC, &req) < 0) {
-      vkr_log("DMA_HEAP_IOCTL_ALLOC(%llu) failed (%s)", (unsigned long long)size, strerror(errno));
+   int base_fd = oneios_alloc_dma_heap(size);
+   if (base_fd < 0)
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-   }
 
-   int base_fd = (int)req.fd;
    int import_fd = os_dupfd_cloexec(base_fd);
    if (import_fd < 0) {
       int err = errno;
@@ -350,6 +555,7 @@ vkr_gbm_get_fd_info_from_allocation_info(UNUSED struct vkr_physical_device *phys
    bo->base_fd = base_fd;
    bo->dma_fd = -1;
    bo->size = size;
+   bo->refs = 1;
 
    *out_gbm_bo = bo;
    *out_fd_info = (VkImportMemoryFdInfoKHR){
@@ -359,6 +565,235 @@ vkr_gbm_get_fd_info_from_allocation_info(UNUSED struct vkr_physical_device *phys
       .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
    };
    return VK_SUCCESS;
+}
+
+bool
+oneios_guest_bo_attach_mem(uint32_t ctx_id,
+                           uint32_t res_id,
+                           struct vkr_device_memory *mem,
+                           uint64_t blob_size,
+                           const void *entries_ptr,
+                           uint32_t entry_count)
+{
+   if (!mem || !mem->gbm_bo)
+      return false;
+   struct oneios_dma_bo *bo = mem->gbm_bo;
+   if (bo->base_fd < 0 || bo->size < blob_size)
+      return false;
+
+   uint64_t ram_sz = 0;
+   uint8_t *ram_base = oneios_get_ram(&ram_sz);
+   const struct oneios_guest_seg *entries = entries_ptr;
+   if (!ram_base || !oneios_validate_segs(bo->size, entries, entry_count, ram_sz))
+      return false;
+
+   struct oneios_guest_seg *segs_copy = malloc((size_t)entry_count * sizeof(*segs_copy));
+   if (!segs_copy)
+      return false;
+   memcpy(segs_copy, entries, (size_t)entry_count * sizeof(*segs_copy));
+
+   int dma_fd = os_dupfd_cloexec(bo->base_fd);
+   if (dma_fd < 0) {
+      free(segs_copy);
+      return false;
+   }
+   uint8_t *dma_ptr = mmap(NULL, bo->size, PROT_READ | PROT_WRITE, MAP_SHARED, dma_fd, 0);
+   if (dma_ptr == MAP_FAILED) {
+      close(dma_fd);
+      free(segs_copy);
+      return false;
+   }
+   uint8_t *last_ptr = calloc(1, bo->size);
+   if (!last_ptr) {
+      munmap(dma_ptr, bo->size);
+      close(dma_fd);
+      free(segs_copy);
+      return false;
+   }
+
+   oneios_dma_buf_sync(dma_fd, ONEIOS_DMA_BUF_SYNC_START | ONEIOS_DMA_BUF_SYNC_READ);
+   oneios_copy_to_guest_segs(dma_ptr, last_ptr, ram_base, segs_copy, entry_count, bo->size);
+   oneios_dma_buf_sync(dma_fd, ONEIOS_DMA_BUF_SYNC_END | ONEIOS_DMA_BUF_SYNC_READ);
+
+   call_once(&oneios_shadow_once, oneios_shadow_once_init);
+   mtx_lock(&oneios_shadow_mutex);
+   if (bo->guest_alive) {
+      mtx_unlock(&oneios_shadow_mutex);
+      free(last_ptr);
+      munmap(dma_ptr, bo->size);
+      close(dma_fd);
+      free(segs_copy);
+      return false;
+   }
+   bo->dev = mem->device;
+   bo->ctx_id = ctx_id;
+   bo->res_id = res_id;
+   bo->dma_fd = dma_fd;
+   bo->dma_ptr = dma_ptr;
+   bo->last_ptr = last_ptr;
+   bo->entries = segs_copy;
+   bo->entry_count = entry_count;
+   bo->guest_alive = true;
+   bo->refs++;
+   if (!bo->in_list) {
+      list_addtail(&bo->link, &oneios_shadow_list);
+      bo->in_list = true;
+   }
+   mtx_unlock(&oneios_shadow_mutex);
+   return true;
+}
+
+int
+oneios_guest_bo_create_external(uint32_t ctx_id,
+                                uint32_t res_id,
+                                uint64_t blob_size,
+                                const void *entries_ptr,
+                                uint32_t entry_count)
+{
+   uint64_t size = align(blob_size, (uint64_t)getpagesize());
+   if (size < 4096)
+      size = 4096;
+
+   uint64_t ram_sz = 0;
+   const uint8_t *ram_base = oneios_get_ram(&ram_sz);
+   const struct oneios_guest_seg *entries = entries_ptr;
+   if (!ram_base || !oneios_validate_segs(size, entries, entry_count, ram_sz))
+      return -1;
+
+   struct oneios_guest_seg *segs_copy = malloc((size_t)entry_count * sizeof(*segs_copy));
+   if (!segs_copy)
+      return -1;
+   memcpy(segs_copy, entries, (size_t)entry_count * sizeof(*segs_copy));
+
+   int base_fd = oneios_alloc_dma_heap(size);
+   if (base_fd < 0) {
+      free(segs_copy);
+      return -1;
+   }
+   int import_fd = os_dupfd_cloexec(base_fd);
+   int dma_fd = os_dupfd_cloexec(base_fd);
+   if (import_fd < 0 || dma_fd < 0) {
+      if (import_fd >= 0) close(import_fd);
+      if (dma_fd >= 0) close(dma_fd);
+      close(base_fd);
+      free(segs_copy);
+      return -1;
+   }
+   uint8_t *dma_ptr = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, dma_fd, 0);
+   uint8_t *last_ptr = calloc(1, size);
+   if (dma_ptr == MAP_FAILED || !last_ptr) {
+      if (dma_ptr != MAP_FAILED) munmap(dma_ptr, size);
+      free(last_ptr);
+      close(dma_fd);
+      close(import_fd);
+      close(base_fd);
+      free(segs_copy);
+      return -1;
+   }
+
+   oneios_dma_buf_sync(dma_fd, ONEIOS_DMA_BUF_SYNC_START | ONEIOS_DMA_BUF_SYNC_WRITE);
+   oneios_copy_from_guest_segs(dma_ptr, last_ptr, ram_base, segs_copy, entry_count, size);
+   oneios_dma_buf_sync(dma_fd, ONEIOS_DMA_BUF_SYNC_END | ONEIOS_DMA_BUF_SYNC_WRITE);
+
+   struct oneios_dma_bo *bo = calloc(1, sizeof(*bo));
+   if (!bo) {
+      free(last_ptr);
+      munmap(dma_ptr, size);
+      close(dma_fd);
+      close(import_fd);
+      close(base_fd);
+      free(segs_copy);
+      return -1;
+   }
+   bo->base_fd = base_fd;
+   bo->size = size;
+   bo->dev = NULL;
+   bo->dma_fd = dma_fd;
+   bo->dma_ptr = dma_ptr;
+   bo->last_ptr = last_ptr;
+   bo->entries = segs_copy;
+   bo->entry_count = entry_count;
+   bo->ctx_id = ctx_id;
+   bo->res_id = res_id;
+   bo->refs = 1;
+   bo->guest_alive = true;
+
+   call_once(&oneios_shadow_once, oneios_shadow_once_init);
+   mtx_lock(&oneios_shadow_mutex);
+   list_addtail(&bo->link, &oneios_shadow_list);
+   bo->in_list = true;
+   mtx_unlock(&oneios_shadow_mutex);
+
+   static _Atomic uint32_t ext_logs = 0;
+   if (atomic_fetch_add_explicit(&ext_logs, 1, memory_order_relaxed) < 16) {
+      vkr_log("oneios: guest_external ctx=%u res=%u size=%llu segs=%u",
+              ctx_id, res_id, (unsigned long long)size, entry_count);
+   }
+   return import_fd;
+}
+
+static inline void *
+oneios_guest_bo_bind_device(uint32_t ctx_id, uint32_t res_id, struct vkr_device *dev)
+{
+   call_once(&oneios_shadow_once, oneios_shadow_once_init);
+   mtx_lock(&oneios_shadow_mutex);
+   list_for_each_entry (struct oneios_dma_bo, bo, &oneios_shadow_list, link) {
+      if (bo->ctx_id == ctx_id && bo->res_id == res_id && bo->guest_alive) {
+         bo->dev = dev;
+         bo->refs++;
+         mtx_unlock(&oneios_shadow_mutex);
+         return bo;
+      }
+   }
+   mtx_unlock(&oneios_shadow_mutex);
+   return NULL;
+}
+
+void
+oneios_guest_bo_detach(uint32_t ctx_id, uint32_t res_id)
+{
+   call_once(&oneios_shadow_once, oneios_shadow_once_init);
+   mtx_lock(&oneios_shadow_mutex);
+   list_for_each_entry_safe (struct oneios_dma_bo, bo, &oneios_shadow_list, link) {
+      if (bo->ctx_id == ctx_id && bo->res_id == res_id && bo->guest_alive) {
+         bo->guest_alive = false;
+         free(bo->entries);
+         bo->entries = NULL;
+         bo->entry_count = 0;
+         if (bo->in_list) {
+            list_del(&bo->link);
+            bo->in_list = false;
+         }
+         bo->refs--;
+         if (bo->refs <= 0)
+            oneios_dma_bo_free_locked(bo);
+         break;
+      }
+   }
+   mtx_unlock(&oneios_shadow_mutex);
+}
+
+void
+oneios_guest_bo_detach_ctx(uint32_t ctx_id)
+{
+   call_once(&oneios_shadow_once, oneios_shadow_once_init);
+   mtx_lock(&oneios_shadow_mutex);
+   list_for_each_entry_safe (struct oneios_dma_bo, bo, &oneios_shadow_list, link) {
+      if (bo->ctx_id == ctx_id && bo->guest_alive) {
+         bo->guest_alive = false;
+         free(bo->entries);
+         bo->entries = NULL;
+         bo->entry_count = 0;
+         if (bo->in_list) {
+            list_del(&bo->link);
+            bo->in_list = false;
+         }
+         bo->refs--;
+         if (bo->refs <= 0)
+            oneios_dma_bo_free_locked(bo);
+      }
+   }
+   mtx_unlock(&oneios_shadow_mutex);
 }
 
 static bool
@@ -451,14 +886,33 @@ oneios_shadow_sync_to_gpu(struct vkr_device *dev)
       return;
    call_once(&oneios_shadow_once, oneios_shadow_once_init);
 
+   uint64_t ram_sz = 0;
+   const uint8_t *ram_base = oneios_get_ram(&ram_sz);
    uint64_t dirty_pages = 0;
    mtx_lock(&oneios_shadow_mutex);
    list_for_each_entry (struct oneios_dma_bo, bo, &oneios_shadow_list, link) {
-      if (bo->dev != dev || !bo->shadow_ptr || !bo->dma_ptr || !bo->last_ptr)
+      if (bo->dev != dev || !bo->dma_ptr || !bo->last_ptr)
+         continue;
+      bool use_segs = bo->guest_alive && bo->entries && ram_base;
+      if (!use_segs && !bo->shadow_ptr)
          continue;
       bool bo_dirty = false;
+      uint32_t seg = 0;
+      uint32_t seg_pos = 0;
       for (uint64_t off = 0; off < bo->size; off += 4096) {
-         const uint8_t *s_page = bo->shadow_ptr + off;
+         const uint8_t *s_page;
+         if (use_segs) {
+            while (seg < bo->entry_count && seg_pos >= bo->entries[seg].len) {
+               seg_pos -= bo->entries[seg].len;
+               seg++;
+            }
+            if (seg >= bo->entry_count)
+               break;
+            s_page = ram_base + bo->entries[seg].ram_off + seg_pos;
+            seg_pos += 4096;
+         } else {
+            s_page = bo->shadow_ptr + off;
+         }
          uint8_t *l_page = bo->last_ptr + off;
          if (memcmp(s_page, l_page, 4096) == 0)
             continue;
@@ -499,20 +953,40 @@ oneios_shadow_sync_from_gpu(struct vkr_device *dev)
       return;
    call_once(&oneios_shadow_once, oneios_shadow_once_init);
 
+   uint64_t ram_sz = 0;
+   uint8_t *ram_base = oneios_get_ram(&ram_sz);
    uint64_t dirty_pages = 0;
    mtx_lock(&oneios_shadow_mutex);
    list_for_each_entry (struct oneios_dma_bo, bo, &oneios_shadow_list, link) {
-      if (bo->dev != dev || !bo->shadow_ptr || !bo->dma_ptr || !bo->last_ptr)
+      if (bo->dev != dev || !bo->dma_ptr || !bo->last_ptr)
+         continue;
+      bool use_segs = bo->guest_alive && bo->entries && ram_base;
+      if (!use_segs && !bo->shadow_ptr)
          continue;
       oneios_dma_buf_sync(bo->dma_fd, ONEIOS_DMA_BUF_SYNC_START | ONEIOS_DMA_BUF_SYNC_READ);
+      uint32_t seg = 0;
+      uint32_t seg_pos = 0;
       for (uint64_t off = 0; off < bo->size; off += 4096) {
+         uint8_t *s_page;
+         if (use_segs) {
+            while (seg < bo->entry_count && seg_pos >= bo->entries[seg].len) {
+               seg_pos -= bo->entries[seg].len;
+               seg++;
+            }
+            if (seg >= bo->entry_count)
+               break;
+            s_page = ram_base + bo->entries[seg].ram_off + seg_pos;
+            seg_pos += 4096;
+         } else {
+            s_page = bo->shadow_ptr + off;
+         }
          const uint8_t *d_page = bo->dma_ptr + off;
          uint8_t *l_page = bo->last_ptr + off;
          if (memcmp(d_page, l_page, 4096) == 0)
             continue;
          const uint64_t *d = (const uint64_t *)d_page;
          uint64_t *l = (uint64_t *)l_page;
-         uint64_t *s = (uint64_t *)(bo->shadow_ptr + off);
+         uint64_t *s = (uint64_t *)s_page;
          for (size_t i = 0; i < 4096 / sizeof(uint64_t); i++) {
             uint64_t dv = d[i];
             if (dv != l[i]) {
@@ -596,8 +1070,114 @@ vkr_gbm_get_fd_info_from_allocation_info(UNUSED struct vkr_physical_device *phys
     assert old_export in txt, "vkr_device_memory.c export hook not found"
     txt = txt.replace(old_export, new_export, 1)
 
+    old_bind = """   mem->udmabuf_fd = udmabuf_fd;
+   mem->gbm_bo = gbm_bo;"""
+    new_bind = """   mem->udmabuf_fd = udmabuf_fd;
+   mem->gbm_bo = gbm_bo;
+#ifdef __ANDROID__
+   if (res_info && !mem->gbm_bo)
+      mem->gbm_bo = oneios_guest_bo_bind_device(ctx->ctx_id, res_info->resourceId, dev);
+#endif"""
+    assert old_bind in txt, "vkr_device_memory.c mem->gbm_bo bind hook not found"
+    txt = txt.replace(old_bind, new_bind, 1)
+
     p.write_text(txt)
-    print("Patched vkr_device_memory.c for Android dma_heap + shadow sync")
+    print("Patched vkr_device_memory.c for Android dma_heap + guest-RAM shadow sync")
+PYEOF
+
+python3 - "$V/src/venus/vkr_renderer.c" <<'PYEOF'
+import sys
+from pathlib import Path
+
+p = Path(sys.argv[1])
+txt = p.read_text()
+if "vkr_renderer_create_guest_resource" not in txt:
+    old_destroy_ctx = """void
+vkr_renderer_destroy_context(uint32_t ctx_id)
+{
+   TRACE_FUNC();
+
+   struct vkr_context *ctx = vkr_renderer_lookup_context(ctx_id);
+   if (!ctx)
+      return;
+
+   list_del(&ctx->head);
+   vkr_context_destroy(ctx);
+}"""
+    new_destroy_ctx = """extern void
+oneios_guest_bo_detach(uint32_t ctx_id, uint32_t res_id);
+extern void
+oneios_guest_bo_detach_ctx(uint32_t ctx_id);
+extern bool
+vkr_context_create_guest_resource(struct vkr_context *ctx,
+                                  uint32_t res_id,
+                                  uint64_t blob_id,
+                                  uint64_t blob_size,
+                                  uint32_t blob_flags,
+                                  const void *entries,
+                                  uint32_t entry_count);
+
+void
+vkr_renderer_destroy_context(uint32_t ctx_id)
+{
+   TRACE_FUNC();
+
+   struct vkr_context *ctx = vkr_renderer_lookup_context(ctx_id);
+   if (!ctx)
+      return;
+
+   list_del(&ctx->head);
+   vkr_context_destroy(ctx);
+   oneios_guest_bo_detach_ctx(ctx_id);
+}"""
+    assert old_destroy_ctx in txt, "vkr_renderer.c destroy_context anchor not found"
+    txt = txt.replace(old_destroy_ctx, new_destroy_ctx, 1)
+
+    old_destroy_res = """void
+vkr_renderer_destroy_resource(uint32_t ctx_id, uint32_t res_id)
+{
+   TRACE_FUNC();
+
+   struct vkr_context *ctx = vkr_renderer_lookup_context(ctx_id);
+   if (ctx)
+      vkr_context_destroy_resource(ctx, res_id);
+}"""
+    new_destroy_res = """bool
+vkr_renderer_create_guest_resource(uint32_t ctx_id,
+                                   uint32_t res_id,
+                                   uint64_t blob_id,
+                                   uint64_t blob_size,
+                                   uint32_t blob_flags,
+                                   const void *entries,
+                                   uint32_t entry_count)
+{
+   TRACE_FUNC();
+   if (!res_id || !blob_size)
+      return false;
+
+   struct vkr_context *ctx = vkr_renderer_lookup_context(ctx_id);
+   if (!ctx)
+      return false;
+
+   return vkr_context_create_guest_resource(ctx, res_id, blob_id, blob_size, blob_flags,
+                                            entries, entry_count);
+}
+
+void
+vkr_renderer_destroy_resource(uint32_t ctx_id, uint32_t res_id)
+{
+   TRACE_FUNC();
+
+   oneios_guest_bo_detach(ctx_id, res_id);
+   struct vkr_context *ctx = vkr_renderer_lookup_context(ctx_id);
+   if (ctx)
+      vkr_context_destroy_resource(ctx, res_id);
+}"""
+    assert old_destroy_res in txt, "vkr_renderer.c destroy_resource anchor not found"
+    txt = txt.replace(old_destroy_res, new_destroy_res, 1)
+
+    p.write_text(txt)
+    print("Patched vkr_renderer.c for guest-RAM resource lifecycle")
 PYEOF
 
 python3 - "$V/src/venus/vkr_queue.c" <<'PYEOF'

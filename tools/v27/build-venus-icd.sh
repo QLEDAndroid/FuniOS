@@ -45,6 +45,13 @@ VkResult
 vn_renderer_create_darwin(struct vn_instance *instance,
                           const VkAllocationCallbacks *alloc,
                           struct vn_renderer **renderer);
+
+VkResult
+vn_renderer_darwin_bo_create_from_host_pointer(struct vn_renderer *renderer,
+                                               VkDeviceSize size,
+                                               vn_object_id mem_id,
+                                               void *host_ptr,
+                                               struct vn_renderer_bo **out_bo);
 #endif
 
 static inline VkResult
@@ -85,6 +92,204 @@ dar_s = dar_p.read_text()
 assert "/* ONEIOS_CAPSET_EXTRA */" in dar_s, "ONEIOS_CAPSET_EXTRA marker missing"
 dar_p.write_text(dar_s.replace("/* ONEIOS_CAPSET_EXTRA */", "\n".join(extra) if extra else "/* no extra capset fields */", 1))
 print("Patched Mesa virtio/vulkan for Darwin Venus ICD; capset fields:", extra)
+
+# Shrink CS/reply shmem pool minimums (9.1 MiB -> 1.4 MiB per context)
+inst_p = root / "src/virtio/vulkan/vn_instance.c"
+inst_s = inst_p.read_text()
+old_pools = """   vn_renderer_shmem_pool_init(instance->renderer, &instance->cs_shmem_pool,
+                               8u << 20);
+
+   vn_renderer_shmem_pool_init(instance->renderer,
+                               &instance->reply_shmem_pool, 1u << 20);"""
+new_pools = """   vn_renderer_shmem_pool_init(instance->renderer, &instance->cs_shmem_pool,
+                               1u << 20);
+
+   vn_renderer_shmem_pool_init(instance->renderer,
+                               &instance->reply_shmem_pool, 256u << 10);"""
+assert old_pools in inst_s, "vn_instance.c pool init anchor not found"
+inst_p.write_text(inst_s.replace(old_pools, new_pools, 1))
+
+# Advertise VK_EXT_external_memory_host natively on Darwin (minImportedHostPointerAlignment = 4096)
+pd_p = root / "src/virtio/vulkan/vn_physical_device.c"
+pd_s = pd_p.read_text()
+old_ext = """   /* use common implementation */
+   exts->EXT_tooling_info = true;
+   exts->EXT_device_memory_report = true;
+}"""
+new_ext = """   /* use common implementation */
+   exts->EXT_tooling_info = true;
+   exts->EXT_device_memory_report = true;
+#ifdef __APPLE__
+   exts->EXT_external_memory_host = true;
+#endif
+}"""
+assert old_ext in pd_s, "vn_physical_device.c EXT_device_memory_report anchor not found"
+pd_s = pd_s.replace(old_ext, new_ext, 1)
+
+old_prop = """   /* VK_EXT_map_memory_placed */
+   uint64_t os_page_size = 4096;
+   os_get_page_size(&os_page_size);
+   props->minPlacedMemoryMapAlignment = os_page_size;"""
+new_prop = """   /* VK_EXT_map_memory_placed */
+   uint64_t os_page_size = 4096;
+   os_get_page_size(&os_page_size);
+   props->minPlacedMemoryMapAlignment = os_page_size;
+#ifdef __APPLE__
+   props->minImportedHostPointerAlignment = 4096;
+#endif"""
+assert old_prop in pd_s, "vn_physical_device.c minPlacedMemoryMapAlignment anchor not found"
+pd_s = pd_s.replace(old_prop, new_prop, 1)
+pd_p.write_text(pd_s)
+
+# Filter VK_EXT_external_memory_host before forwarding vkCreateDevice to host renderer
+dev_p = root / "src/virtio/vulkan/vn_device.c"
+dev_s = dev_p.read_text()
+old_blk = """   if (app_exts->EXT_pci_bus_info) {
+      /* always filter for simplicity */
+      block_exts[block_count++] = VK_EXT_PCI_BUS_INFO_EXTENSION_NAME;
+   }"""
+new_blk = """   if (app_exts->EXT_pci_bus_info) {
+      /* always filter for simplicity */
+      block_exts[block_count++] = VK_EXT_PCI_BUS_INFO_EXTENSION_NAME;
+   }
+
+   if (app_exts->EXT_external_memory_host) {
+      block_exts[block_count++] = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
+   }"""
+assert old_blk in dev_s, "vn_device.c EXT_pci_bus_info anchor not found"
+dev_p.write_text(dev_s.replace(old_blk, new_blk, 1))
+
+# Implement host-pointer import + vkGetMemoryHostPointerPropertiesEXT in vn_device_memory.c
+dm_p = root / "src/virtio/vulkan/vn_device_memory.c"
+dm_s = dm_p.read_text()
+
+old_alloc_fn = """static VkResult
+vn_device_memory_alloc(struct vn_device *dev,"""
+new_alloc_fn = """#ifdef __APPLE__
+static VkResult
+vn_device_memory_import_host_pointer(
+   struct vn_device *dev,
+   struct vn_device_memory *mem,
+   const VkMemoryAllocateInfo *alloc_info,
+   const VkImportMemoryHostPointerInfoEXT *import_host_info)
+{
+   if (import_host_info->handleType !=
+          VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT ||
+       !import_host_info->pHostPointer)
+      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+
+   struct vn_renderer_bo *bo = NULL;
+   VkResult result = vn_renderer_darwin_bo_create_from_host_pointer(
+      dev->renderer, alloc_info->allocationSize, mem->base.id,
+      import_host_info->pHostPointer, &bo);
+   if (result != VK_SUCCESS)
+      return result;
+
+   struct vn_device_memory_alloc_info local_info;
+   const VkMemoryAllocateInfo *fixed =
+      vn_device_memory_fix_alloc_info(alloc_info, 0, true, &local_info);
+
+   const VkImportMemoryResourceInfoMESA import_memory_resource_info = {
+      .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_RESOURCE_INFO_MESA,
+      .pNext = fixed->pNext,
+      .resourceId = bo->res_id,
+   };
+   local_info.alloc.pNext = &import_memory_resource_info;
+
+   VkDevice dev_handle = vn_device_to_handle(dev);
+   VkDeviceMemory mem_handle = vn_device_memory_to_handle(mem);
+   result = vn_call_vkAllocateMemory(dev->primary_ring, dev_handle,
+                                     &local_info.alloc, NULL, &mem_handle);
+   if (result != VK_SUCCESS) {
+      vn_renderer_bo_unref(dev->renderer, bo);
+      return result;
+   }
+
+   mem->base_bo = bo;
+   return VK_SUCCESS;
+}
+#endif
+
+static VkResult
+vn_device_memory_alloc(struct vn_device *dev,"""
+assert old_alloc_fn in dm_s, "vn_device_memory.c vn_device_memory_alloc anchor not found"
+dm_s = dm_s.replace(old_alloc_fn, new_alloc_fn, 1)
+
+old_report = """   const uint64_t mem_obj_id =
+      (mem_vk->import_handle_type | mem_vk->export_handle_types)
+         ? mem->base_bo->res_id
+         : mem->base.id;"""
+new_report = """   const uint64_t mem_obj_id =
+      (mem->base_bo && (mem_vk->import_handle_type | mem_vk->export_handle_types))
+         ? mem->base_bo->res_id
+         : mem->base.id;"""
+assert old_report in dm_s, "vn_device_memory.c emit_report anchor not found"
+dm_s = dm_s.replace(old_report, new_report, 1)
+
+old_dispatch = """   const VkImportMemoryFdInfoKHR *import_fd_info =
+      vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_FD_INFO_KHR);
+
+   VkResult result;
+   if (mem->base.vk.ahardware_buffer) {
+      result = vn_android_device_import_ahb(dev, mem, pAllocateInfo);
+   } else if (import_fd_info) {
+      result = vn_device_memory_import_dma_buf(dev, mem, pAllocateInfo,
+                                               import_fd_info->fd);
+   } else {"""
+new_dispatch = """   const VkImportMemoryFdInfoKHR *import_fd_info =
+      vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_FD_INFO_KHR);
+#ifdef __APPLE__
+   const VkImportMemoryHostPointerInfoEXT *import_host_info =
+      vk_find_struct_const(pAllocateInfo->pNext,
+                           IMPORT_MEMORY_HOST_POINTER_INFO_EXT);
+#endif
+
+   VkResult result;
+   if (mem->base.vk.ahardware_buffer) {
+      result = vn_android_device_import_ahb(dev, mem, pAllocateInfo);
+#ifdef __APPLE__
+   } else if (import_host_info) {
+      result = vn_device_memory_import_host_pointer(dev, mem, pAllocateInfo,
+                                                    import_host_info);
+#endif
+   } else if (import_fd_info) {
+      result = vn_device_memory_import_dma_buf(dev, mem, pAllocateInfo,
+                                               import_fd_info->fd);
+   } else {"""
+assert old_dispatch in dm_s, "vn_device_memory.c vn_AllocateMemory dispatch anchor not found"
+dm_s = dm_s.replace(old_dispatch, new_dispatch, 1)
+
+host_props_fn = """
+
+#ifdef __APPLE__
+VKAPI_ATTR VkResult VKAPI_CALL
+vn_GetMemoryHostPointerPropertiesEXT(
+   VkDevice device,
+   VkExternalMemoryHandleTypeFlagBits handleType,
+   const void *pHostPointer,
+   VkMemoryHostPointerPropertiesEXT *pMemoryHostPointerProperties)
+{
+   struct vn_device *dev = vn_device_from_handle(device);
+   if (handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT ||
+       !pHostPointer || (((uintptr_t)pHostPointer) & 4095ull) != 0)
+      return vn_error(dev->instance, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+
+   uint32_t bits = 0;
+   const VkPhysicalDeviceMemoryProperties *props =
+      &dev->physical_device->memory_properties;
+   for (uint32_t i = 0; i < props->memoryTypeCount; i++) {
+      if (props->memoryTypes[i].propertyFlags &
+          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
+         bits |= 1u << i;
+   }
+   pMemoryHostPointerProperties->memoryTypeBits = bits;
+   return VK_SUCCESS;
+}
+#endif
+"""
+dm_s = dm_s + host_props_fn
+dm_p.write_text(dm_s)
+print("Patched Mesa Venus ICD for shrunk pools + VK_EXT_external_memory_host")
 PY
 
 SDK="$(xcrun --sdk iphoneos --show-sdk-path)"

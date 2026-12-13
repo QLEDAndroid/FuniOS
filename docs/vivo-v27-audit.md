@@ -96,10 +96,11 @@ Inspected `tools/v27/vn_renderer_darwin.c` (lines 301–520):
 
 ## 6. Ordered Fix Sequence (Status)
 
-1. **[Implemented — pending device test]** Fix `ram_fd`/`dma_buf` split-brain via Option A shadow-sync in `tools/v27/build-venus-lib.sh` (`vkr_context.c`, `vkr_device_memory.c`, `vkr_queue.c`).
-2. **[Implemented — pending device test]** Remove `IpcConn.pool`, `mmap(MAP_FIXED)`, and `munmap` VA hole in `runtime/xnuhost/src/gpu3d_venus.rs` so `vkr_shm_pool` solely owns `drm-host-pool`.
-3. **[Implemented — pending device test]** Fix `tools/v27/vn_renderer_darwin.c` (`dw_submit`, `dw_sync_read`, `dw_wait`, capset marker) + `tools/v27/build-venus-icd.sh` capset field injection.
-4. **Next (after CI builds finish):** Boot-test BOTH new artifacts on Vivo V27 (`xnuhost` + `oneios-venus` + `vivo-v27-combined.gpuaddon` + `.cdhashes`).
-5. **Once `VK_TIMEOUT` clears and `frames > 0` renders:**
+1. **[Verified on Vivo V27 in `522c929`]** Fix `ram_fd`/`dma_buf` split-brain via shadow-sync (`tools/v27/build-venus-lib.sh`), remove `IpcConn.pool` collision (`runtime/xnuhost/src/gpu3d_venus.rs`), and fix `vn_renderer_darwin.c` sync/wait/capset logic -> `VK_TIMEOUT` eliminated (`submits +563`, `frames +3`, `RP enc +24`).
+2. **[Implemented — pending CI & device test]** Fix blank display & `48 MiB` pool exhaustion uncovered in `522c929` boot test:
+   - Native `VK_EXT_external_memory_host` in Mesa Venus over `DW_CREATE_BLOB_USER` (`BLOB_HOST3D_GUEST`), eliminating `SpringBoard[30] problem surface import refused ... symbol: None`.
+   - Unified guest-RAM shadow sync (`OP_CREATE_GUEST_RES` + `VENUS_RAM_HOST_VA` + `oneios_guest_bo_*`) and shrunk shmem pools (`8 MiB -> 1 MiB` CS, `1 MiB -> 256 KiB` reply).
+   - 4-byte `VENUS_NOP_CMD` for zero-size `dw_submit` (`op 5 0xe00002c2`) and `build-v27-metal.yml` `macos-26` default runner.
+3. **Once non-blank `frames > 0` displays on Vivo V27:**
    - Debug silent speaker (`oneios-audio` / `AAudio` routing).
    - Debug black Camera viewfinder (`cameracaptured` / `H9ISP.mediacapture` / `oneios-camera`).

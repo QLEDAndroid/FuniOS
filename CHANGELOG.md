@@ -7,6 +7,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Fixed
+- **Guest `VK_EXT_external_memory_host` & `IOSurface` imports (`tools/v27/build-venus-icd.sh`, `tools/v27/vn_renderer_darwin.c`):** Advertised `VK_EXT_external_memory_host` (`minImportedHostPointerAlignment = 4096`) natively in Mesa Venus on Darwin, implemented `vn_GetMemoryHostPointerPropertiesEXT`, filtered the extension before forwarding `vkCreateDevice`, and wired `VkImportMemoryHostPointerInfoEXT` through `DW_CREATE_BLOB_USER` (`BLOB_HOST3D_GUEST`), eliminating `SpringBoard[30] problem surface import refused ... symbol: None` blank frames.
+- **Unified Guest-RAM Shadow Sync & Pool Exhaustion Fix (`runtime/xnuhost/src/gpu3d_venus.rs`, `runtime/xnuhost/tools/oneios_venus.rs`, `tools/v27/build-venus-lib.sh`, `tools/v27/vn_renderer_darwin.c`, `tools/v27/build-venus-icd.sh`):**
+  - Switched `dw_bo_create_from_device_memory` to `DW_BLOB_MEM_HOST3D_GUEST` and added `OP_CREATE_GUEST_RES` + `vkr_renderer_create_guest_resource` / `oneios_guest_bo_*` refcounted segment-walking shadow sync over `VENUS_RAM_HOST_VA` so neither `IOSurface`s nor `VkDeviceMemory` blobs consume the `48 MiB` `drm-host-pool`.
+  - Shrunk Mesa Venus `cs_shmem_pool` (`8 MiB -> 1 MiB`) and `reply_shmem_pool` (`1 MiB -> 256 KiB`), cutting per-context transport pool footprint from `~9.13 MiB` to `~1.38 MiB` and resolving 4th-context `venus_host pool: exhausted (8388608 wanted)`.
+- **Zero-size `DW_EXECBUFFER` (`op 5 0xe00002c2`) fix (`tools/v27/vn_renderer_darwin.c`, `runtime/xnuhost/src/gpu3d_venus.rs`):** Sent a 4-byte `VENUS_NOP_CMD` (`0x4E4F5030`) for fence-only `dw_submit` calls (ignored cleanly by `IpcRenderer::submit`) so XNU `CMD_SUBMIT_3D` never rejects `size == 0`.
+- **`.github/workflows/build-v27-metal.yml`:** Changed default runner from broken `macos-15-intel` to `macos-26` (Apple Silicon ARM64).
+
+## [2026-12-13] — `VK_TIMEOUT` Resolved via `ram_fd` Shadow Sync (`522c929`)
+
+### Fixed
 - `tools/v27/build-venus-lib.sh` (`vkr_context.c`, `vkr_device_memory.c`, `vkr_queue.c`): added 3-way page-diff shadow sync (`oneios_shadow_sync_to_gpu` / `oneios_shadow_sync_from_gpu`) between `xnuhost-ram` (`vkr_shm_pool`) and `/dev/dma_heap/system` `dma_buf`s so iOS guest tasks and Mali-G610 share coherent memory through `ram_fd`.
 - `runtime/xnuhost/src/gpu3d_venus.rs`: removed split-brain `mmap(MAP_FIXED)` / `munmap` over `pool_host` and removed `IpcConn.pool` so `vkr_shm_pool` is the single allocator for `drm-host-pool`.
 - `tools/v27/vn_renderer_darwin.c` & `tools/v27/build-venus-icd.sh`: fixed premature `dw_submit` sync value updates, cross-ring fence overwrites, `dw_wait` `wait_any` / `sync_values` handling, `dw_sync_read` fence polling, and capset fields (`allow_vk_wait_syncs`, `supports_multiple_timelines`, `supports_blob_id_0`, `has_guest_vram`).

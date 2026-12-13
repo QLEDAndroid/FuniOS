@@ -3,7 +3,7 @@
 //! Loads /system/lib64/libvulkan.so via dlopen (no static NEEDED entry) and imports dma-buf fds
 //! via VK_EXT_external_memory_dma_buf + VK_KHR_external_fence_fd.
 
-use crate::gpu3d::{Entry, Errno, Gpu3d, LogFn, Pool, Retire, BLOB_FLAG_MAPPABLE, MAP_CACHE_CACHED, MAP_CACHE_UNCACHED};
+use crate::gpu3d::{Entry, Errno, Gpu3d, LogFn, Pool, Retire, BLOB_FLAG_MAPPABLE, BLOB_HOST3D_GUEST, MAP_CACHE_CACHED, MAP_CACHE_UNCACHED};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -584,6 +584,8 @@ const OP_SUBMIT_FENCE: u32 = 5;
 const OP_CREATE_RES: u32 = 6;
 const OP_DESTROY_RES: u32 = 8;
 const OP_SHUTDOWN: u32 = 9;
+const OP_CREATE_GUEST_RES: u32 = 10;
+const VENUS_NOP_CMD: [u8; 4] = 0x4E4F_5030u32.to_le_bytes();
 
 fn ipc_u32(b: &[u8], off: usize) -> u32 {
     u32::from_le_bytes(b[off..off + 4].try_into().unwrap())
@@ -676,6 +678,8 @@ struct IpcBlob {
 
 struct IpcConn {
     fd: RawFd,
+    ram_phys: u64,
+    ram_size: u64,
     pool_fd_off: u64,
     pool_size: u64,
     blobs: HashMap<u32, IpcBlob>,
@@ -730,6 +734,65 @@ fn conn_create_blob(c: &mut IpcConn, ctx: u32, res: u32, blob_id: u64, size: u64
         "gpu3d_venus: refusing non-pool mappable blob ctx={ctx} res={res} blob_id={blob_id} fd_type={fd_type} fd_off=0x{fd_offset:x} size={size}"
     );
     Err(Errno(libc::ENOMEM))
+}
+
+fn conn_create_guest_blob(
+    c: &mut IpcConn,
+    ctx: u32,
+    res: u32,
+    blob_id: u64,
+    size: u64,
+    flags: u32,
+    entries: &[Entry],
+) -> Result<(), Errno> {
+    if entries.is_empty() || c.ram_size == 0 {
+        return Err(Errno(libc::EINVAL));
+    }
+    let mut coalesced: Vec<(u64, u32)> = Vec::with_capacity(entries.len());
+    for e in entries {
+        let Some(ram_off) = e.addr.checked_sub(c.ram_phys) else {
+            return Err(Errno(libc::EINVAL));
+        };
+        let end = ram_off.checked_add(e.length as u64).ok_or(Errno(libc::EINVAL))?;
+        if e.length == 0 || end > c.ram_size {
+            return Err(Errno(libc::EINVAL));
+        }
+        if let Some((prev_off, prev_len)) = coalesced.last_mut() {
+            if *prev_off + *prev_len as u64 == ram_off {
+                if let Some(merged) = prev_len.checked_add(e.length) {
+                    *prev_len = merged;
+                    continue;
+                }
+            }
+        }
+        coalesced.push((ram_off, e.length));
+    }
+    let msg_len = 36 + coalesced.len() * 16;
+    if msg_len > 192 * 1024 {
+        eprintln!(
+            "gpu3d_venus: guest blob too fragmented ctx={ctx} res={res} segs={} bytes={msg_len}",
+            coalesced.len()
+        );
+        return Err(Errno(libc::E2BIG));
+    }
+    let mut req = Vec::with_capacity(msg_len);
+    req_u32(&mut req, OP_CREATE_GUEST_RES);
+    req_u32(&mut req, ctx);
+    req_u32(&mut req, res);
+    req_u64(&mut req, blob_id);
+    req_u64(&mut req, size);
+    req_u32(&mut req, flags);
+    req_u32(&mut req, coalesced.len() as u32);
+    for (ram_off, len) in coalesced {
+        req_u64(&mut req, ram_off);
+        req_u32(&mut req, len);
+        req_u32(&mut req, 0);
+    }
+    let (rep, fd) = c.call(&req, None)?;
+    let _owned = fd.map(|f| unsafe { OwnedFd::from_raw_fd(f) });
+    ipc_status(&rep)?;
+    c.blobs.insert(res, IpcBlob { ctx, off: 0, mapped: false, cache: 0 });
+    Ok(())
 }
 
 fn conn_destroy_blob(c: &mut IpcConn, res: u32) {
@@ -791,7 +854,7 @@ impl Drop for IpcRenderer {
 pub fn open_ipc(
     ram_fd: RawFd,
     ram_phys: u64,
-    _ram_size: u64,
+    ram_size: u64,
     _pool_host: *mut u8,
     pool_pa: u64,
     pool_size: u64,
@@ -827,11 +890,16 @@ pub fn open_ipc(
         .arg("--serve")
         .env("ONEIOS_VENUS_CMD_FD", cmd[1].to_string())
         .env("ONEIOS_VENUS_NOTIFY_FD", notify[1].to_string());
-    if pool_fd >= 0 && pool_size > 0 {
-        cmd_builder
-            .env("VENUS_POOL_FD", pool_fd.to_string())
-            .env("VENUS_POOL_FD_OFFSET", pool_fd_off.to_string())
-            .env("VENUS_POOL_SIZE", pool_size.to_string());
+    if pool_fd >= 0 {
+        if ram_size > 0 {
+            cmd_builder.env("VENUS_RAM_SIZE", ram_size.to_string());
+        }
+        if pool_size > 0 {
+            cmd_builder
+                .env("VENUS_POOL_FD", pool_fd.to_string())
+                .env("VENUS_POOL_FD_OFFSET", pool_fd_off.to_string())
+                .env("VENUS_POOL_SIZE", pool_size.to_string());
+        }
     }
     let spawned = cmd_builder.spawn();
     unsafe {
@@ -849,7 +917,7 @@ pub fn open_ipc(
             return Err(format!("spawn {}: {e}", exe.display()));
         }
     };
-    let mut conn = IpcConn { fd: cmd[0], pool_fd_off, pool_size, blobs: HashMap::new() };
+    let mut conn = IpcConn { fd: cmd[0], ram_phys, ram_size, pool_fd_off, pool_size, blobs: HashMap::new() };
     let (rep, _) = conn.call(&OP_GET_CAPSET.to_le_bytes(), None).map_err(|e| format!("GetCapset: {e}"))?;
     ipc_status(&rep).map_err(|e| format!("GetCapset: {e}"))?;
     if rep.len() < 8 {
@@ -932,6 +1000,9 @@ impl Gpu3d for IpcRenderer {
     }
 
     fn submit(&self, ctx: u32, commands: &[u8]) -> Result<(), Errno> {
+        if commands == &VENUS_NOP_CMD {
+            return Ok(());
+        }
         let mut req = Vec::with_capacity(12 + commands.len());
         req_u32(&mut req, OP_SUBMIT_CMD);
         req_u32(&mut req, ctx);
@@ -958,13 +1029,16 @@ impl Gpu3d for IpcRenderer {
         &self,
         ctx: u32,
         res: u32,
-        _blob_mem: u32,
+        blob_mem: u32,
         flags: u32,
         blob_id: u64,
         size: u64,
-        _entries: &[Entry],
+        entries: &[Entry],
     ) -> Result<(), Errno> {
         let mut c = self.conn.lock().unwrap();
+        if blob_mem == BLOB_HOST3D_GUEST && !entries.is_empty() {
+            return conn_create_guest_blob(&mut c, ctx, res, blob_id, size, flags, entries);
+        }
         conn_create_blob(&mut c, ctx, res, blob_id, size, flags)
     }
 

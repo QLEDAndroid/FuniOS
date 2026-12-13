@@ -1,6 +1,6 @@
 # Vivo V27 5G (`V2231`) — iOS 27.0.1 (`24A446`) Project Handoff
 
-**Last updated:** `2026-12-13` (commit `9cd47db` on `main`)  
+**Last updated:** `2026-12-13` (post-`522c929` `VK_TIMEOUT` verification; `IOSurface` + guest-RAM pool + `op 5` fix batch)  
 **Related:** [Status](vivo-v27.md) · [Architecture Audit](vivo-v27-audit.md) · [Changelog](../CHANGELOG.md)
 
 ---
@@ -55,24 +55,29 @@ $log | Select-String "vkQueueSubmit|vkWaitSemaphores|vkWaitForFences|vkGetSemaph
 
 1. **`0111-icd-entry.patch` & `--no-metal-rt` (`build-v27-metal.yml`, `metal2vulkan` `624bab3`):** Rebased onto `trace-metal-vulkan-init.patch`; `NativeAdrenoMetal` + `libvulkan_freedreno.dylib` (`vn_renderer_darwin.c`) load cleanly (`code signature ... error 0`, `library validation ... error 0`).
 2. **Venus `dma_buf` Allocation (`tools/v27/build-venus-lib.sh`, `5b07b0e`):** Patched `vkr_device_memory.c` with `#elif defined(__ANDROID__)` using `/dev/dma_heap/system` (`ONEIOS_DMA_HEAP_IOCTL_ALLOC`). Verified `CREATE_RES blob_id=9 ok=true fd_type=0`.
-3. **Venus GPU Pool Expansion (`runtime/xnuhost/src/session/board.rs`, `2dc7bf1`):** `MEDIA_POOL_BYTES = 16 << 20`, Venus `pool_bytes = (64 << 20) - media_bytes` (`48 MiB`, or `64 MiB` with `--encoder off`). Fixed `venus_host pool: exhausted` / `OutOfMemory(Host)`.
+3. **Venus GPU Pool Expansion (`runtime/xnuhost/src/session/board.rs`, `2dc7bf1`):** `MEDIA_POOL_BYTES = 16 << 20`, Venus `pool_bytes = (64 << 20) - media_bytes` (`48 MiB`, or `64 MiB` with `--encoder off`).
 4. **`VENUS_POOL_FD` & `map_blob` Offset (`gpu3d_venus.rs`, `0273fc1`, `41e7374`):** Shared `xnuhost-ram` mapping (`fd_type == 2`) + pool-relative `map_blob` offsets.
 5. **Venus IPC & `vkr_queue.c` Diagnostics (`oneios_venus.rs` `fa44eb1`, `build-venus-lib.sh` `9cd47db`):** Logs `RETIRE_FENCE` (`ring > 0`), `SUBMIT_FENCE`, `SLOW op=` (`>= 50 ms`), plus `vkQueueSubmit` / `vkWaitSemaphores` / `vkWaitForFences` / `vkGetSemaphoreCounterValue` / `vkSignalSemaphore` details.
+6. **`VK_TIMEOUT` Resolved (`522c929`, verified on Vivo V27):** 3-way page-diff shadow sync, single `vkr_shm_pool` ownership, and `vn_renderer_darwin.c` sync/wait/capset fixes unblocked `backboardd[63]`, `cameracaptured[61]`, and `SpringBoard[30]` (`submits +563`, `frames +3`, `RP enc +24`, `fence timeouts +0`).
 
 ---
 
-## 4. Current Active Blocker & Implemented Fixes (Pending Device Test)
+## 4. Current Active Fix Batch (Built via CI, Pending Device Test)
 
-- **Symptom being resolved:** Guest processes (`backboardd[63]`, `cameracaptured[61]`, `iconservicesagen[202]`, `SpringBoard[30]`, etc.) failed Metal init after 10 s with `no-device device: Vulkan(VkResultCode(2))` (`VK_TIMEOUT` in `prime.rs::batch()`).
-- **Root-cause fixes implemented from [docs/vivo-v27-audit.md](vivo-v27-audit.md) (built in CI, pending on-device test):**
-  1. **Shadow-synced `ram_fd` <-> `dma_buf` (`tools/v27/build-venus-lib.sh`):** Mappable `VkDeviceMemory` blobs export a `vkr_shm_pool` (`ram_fd`) slice (`fd_type == 2`) synced via 3-way page-diff + `DMA_BUF_IOCTL_SYNC` on `vkQueueSubmit` / `vkQueueSubmit2` / `vkr_queue_sync_retire` / `vkWaitSemaphores` / `vkGetSemaphoreCounterValue` / `vkWaitForFences` / `vkGetFenceStatus`.
-  2. **Single `drm-host-pool` allocator (`runtime/xnuhost/src/gpu3d_venus.rs`):** Removed `IpcConn.pool`, `mmap(MAP_FIXED)`, and `munmap` over `pool_host` so `vkr_shm_pool` solely owns `drm-host-pool`.
-  3. **`vn_renderer_darwin.c` & `build-venus-icd.sh`:** Fixed `dw_submit` premature `s->value` assignment & cross-ring overwrite, `dw_sync_read` fence polling, `dw_wait` `wait_any`/`sync_values`/deadline handling, and Venus capset field forwarding.
+- **Issues found in `522c929` boot log (`xnuhost.log`):**
+  1. **Blank display (`frame 1..33 blank`):** `SpringBoard[30] problem surface import refused ... symbol: None` — `metal2vulkan`'s `import_host_memory()` needed `VK_EXT_external_memory_host` for `IOSurface` imports, which Mali-G610 and Mesa Venus did not expose.
+  2. **`48 MiB` `venus_host pool` exhaustion on 4th context:** `iconservicesagen[200]` and `MercuryPosterExt[261]` failed with `venus_host pool: exhausted (8388608 wanted)` because 3 contexts consumed `~44 MiB` (`8 MiB` CS shmem + `1 MiB` reply + `4 MiB` `m2v` slab each).
+  3. **`refusals +2 (op 5 0xe00002c2)`:** Fence-only `dw_submit` with `cs_size == 0` hit `CMD_SUBMIT_3D`'s `size == 0` guard.
+- **Fixes implemented:**
+  1. **`VK_EXT_external_memory_host` in Mesa Venus (`build-venus-icd.sh`, `vn_renderer_darwin.c`):** Native Darwin extension (`minImportedHostPointerAlignment = 4096`), `vn_GetMemoryHostPointerPropertiesEXT`, `vkCreateDevice` extension filtering, and `VkImportMemoryHostPointerInfoEXT` wired over `DW_CREATE_BLOB_USER` (`BLOB_HOST3D_GUEST`).
+  2. **Unified Guest-RAM Shadow Sync (`gpu3d_venus.rs`, `oneios_venus.rs`, `build-venus-lib.sh`, `vn_renderer_darwin.c`):** Moves `VkDeviceMemory` and `IOSurface` imports onto guest RAM (`OP_CREATE_GUEST_RES` + `VENUS_RAM_HOST_VA` + refcounted `oneios_dma_bo`) so only transport rings/shmem use `drm-host-pool`.
+  3. **Shrunk Shmem Pools (`build-venus-icd.sh`):** `cs_shmem_pool` `8 MiB -> 1 MiB`, `reply_shmem_pool` `1 MiB -> 256 KiB` (`~9.13 MiB -> ~1.38 MiB` per context).
+  4. **Fence-only `dw_submit` NOP (`vn_renderer_darwin.c`, `gpu3d_venus.rs`) & `build-v27-metal.yml` `macos-26` default runner.**
 
 ---
 
 ## 5. Immediate Next Steps & Stage C Roadmap
 
-1. **Test fresh CI builds on Vivo V27** (deploy BOTH `xnuhost` + `oneios-venus` from `vivo-v27-runtime-arm64.zip` AND `vivo-v27-combined.gpuaddon` + `.cdhashes` from `vivo-v27-mali-metal.zip`) and inspect `xnuhost.log` (`shadow_export`, `shadow_sync`, `vkQueueSubmit`, `vkWaitSemaphores`, `oneios-gpu-report`).
+1. **Test fresh CI builds on Vivo V27** (deploy BOTH `xnuhost` + `oneios-venus` from `vivo-v27-runtime-arm64.zip` AND `vivo-v27-combined.gpuaddon` + `.cdhashes` from `vivo-v27-mali-metal.zip`) and inspect `xnuhost.log` (`CREATE_GUEST_RES`, `guest_external`, zero `surface import refused`, zero `venus_host pool: exhausted`, and visible `oneios-display` frames).
 2. **Once `frames > 0` renders:** Debug silent speaker (`oneios-audio` / `AAudio` routing) and black Camera viewfinder (`cameracaptured` / `H9ISP.mediacapture` / `oneios-camera`).
 3. **Stage C Wishlist:** RAM tuning (`7422 MiB` host, `2560 MiB` guest) + safe Android trim, Dynamic Island + `Vivo V27 5G` identity, Vivo FlashCharge wattage bridge, Android ↔ iOS shared storage, and toggleable rootless Jailbreak (`jb=0/1`) + Manager APK.

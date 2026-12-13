@@ -1,3 +1,5 @@
+> **Vivo V27 5G (`V2231`, `MT6886`, Mali-G610 MC4) Fork:** This fork targets iOS 27.0.1 (`24A446`, `iPhone18,2`) on Vivo V27 5G via `oneios-venus` + Mesa Venus ICD (`--display shm --gpu venus`) with zero flashing (`ReSukiSU`). See [Vivo V27 Status](docs/vivo-v27.md), [Context Handoff](docs/vivo_v27_context_handoff.md), [Architecture Audit](docs/vivo-v27-audit.md), and [CHANGELOG.md](CHANGELOG.md).
+
 # OneiOS
 
 Run **iOS 27** side by side with One UI on a rooted **Samsung Galaxy S24 Ultra** (`SM-S928B`), with multi-device support merged for the **Galaxy S25, S25+, S25 Ultra, S26, S26 Ultra, and Galaxy A56**. Nothing is flashed: the iOS image lives in a folder, One UI's Linux kernel keeps running, and you switch into iOS and back to One UI the way [OneOS](https://github.com/fahadalijaved/OneOS) switches Android systems.

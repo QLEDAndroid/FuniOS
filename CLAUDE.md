@@ -1,9 +1,13 @@
+<!-- VIVO-V27-FAST-CONTEXT -->
+> **Vivo V27 5G (`V2231`, `MT6886`, `Mali-G610`) Fork:** Read [AGENTS.md](AGENTS.md), [docs/vivo-v27.md](docs/vivo-v27.md), [docs/vivo_v27_context_handoff.md](docs/vivo_v27_context_handoff.md), [docs/vivo-v27-audit.md](docs/vivo-v27-audit.md), and [CHANGELOG.md](CHANGELOG.md) first. Upstream S24 Ultra reference docs are archived under `docs/archive/`.
+<!-- /VIVO-V27-FAST-CONTEXT -->
+
 # Working on OneiOS
 
 Goal: iOS 27 (iPhone18,2, 27.0.1 `24A446`) booted next to One UI on a rooted Galaxy S24 Ultra (SM-S928, SM8650,
 KernelSU), switched to and back the way OneOS switches Androids. XNU runs as a Linux process (xnuhost) on One UI's
-kernel. Read first: [README.md](README.md) (status), [docs/architecture.md](docs/architecture.md),
-[docs/building.md](docs/building.md).
+kernel. Read first: [README.md](README.md) (status), [docs/archive/architecture.md](docs/archive/architecture.md),
+[docs/archive/building.md](docs/archive/building.md).
 
 ## The owner's rules (read these first)
 

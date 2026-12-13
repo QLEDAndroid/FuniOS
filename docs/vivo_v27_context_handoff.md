@@ -1,68 +1,79 @@
-# Vivo V27 5G (`V2231`) — iOS 27.0.1 (`24A446`) Porting Context & Handoff
+# Vivo V27 5G (`V2231`) — iOS 27.0.1 (`24A446`) Project Handoff
 
-**Last updated:** 2026-12-08 23:31 WIB (`UTC+7`)  
-**Repository:** `QLEDAndroid/OneiOS-Vivo-V27` (`C:\Users\Habibul\Downloads\OneiOS-Vivo-V27`)  
-**Target Device:** Vivo V27 5G (`V2231`), MediaTek Dimensity 7200 (`MT6886`), ARM Mali-G610 MC4, `7422 MiB` RAM (`~6143 MiB` zram), `39-bit` user VA, locked bootloader with temporary root (`ReSukiSU`).
+**Last updated:** `2026-12-13` (commit `9cd47db` on `main`)  
+**Related:** [Status](vivo-v27.md) · [Architecture Audit](vivo-v27-audit.md) · [Changelog](../CHANGELOG.md)
 
 ---
 
-## 1. Hard Constraints & Workflow Rules
-- **Zero flash writes / zero bootloader unlock / zero data loss:** Everything on-device stays inside `/data/local/tmp/oneios/` and `/data/local/tmp/staging/`. Never stop `surfaceflinger` (`--display shm` + `oneios-display` over live `surfaceflinger`).
-- **Low-end Windows laptop:** Never install Rust, Android NDK, LLVM, or Docker locally. All builds run on **GitHub Actions** (`ubuntu-latest` / `macos-15-intel`). Keep `C:` clean; use `D:` only for temporary transfers.
-- **PowerShell & ADB rules:**
+## 1. Target Hardware, OS & Repository
+
+- **Device:** Vivo V27 5G (`V2231`), MediaTek Dimensity 7200 (`MT6886`), ARM **Mali-G610 MC4** (`vendor=0x13b5`, `device=0xa8670000`, Vulkan `1.3.219`, driver `0x9801000`), `7422 MiB` RAM, `39-bit` VA.
+- **Guest OS:** **iOS 27.0.1 (`24A446`, `iPhone18,2`)** via OneiOS.
+- **Repo:** `QLEDAndroid/OneiOS-Vivo-V27` (Windows: `C:\Users\Habibul\Downloads\OneiOS-Vivo-V27`).
+- **Verified Mali-G610 Capabilities (`mali-vk-probe` & `vkjson.txt`):**
+  - `VK_EXT_external_memory_dma_buf=YES`, `VK_ANDROID_external_memory_android_hardware_buffer=YES`, `VK_KHR_external_memory_fd=YES`, `VK_KHR_external_semaphore_fd=YES`, `VK_KHR_external_fence_fd=YES`, `VK_EXT_image_drm_format_modifier=YES`, `VK_KHR_timeline_semaphore=YES`, `VK_KHR_synchronization2=YES`, `VK_KHR_dynamic_rendering=YES`.
+  - `/dev/dma_heap/system` and `/dev/dma_heap/system-uncached` present (`/dev/udmabuf` and `/dev/ion` absent).
+
+---
+
+## 2. Hard Constraints & Workflow Rules
+
+- **Locked bootloader + temporary root (`ReSukiSU`):** ZERO flash writes, ZERO bootloader unlock, ZERO data loss. All runtime files, configs, and logs stay under `/data/local/tmp/oneios/` and `/data/local/tmp/staging/`.
+- **Keep `surfaceflinger` running:** `--display shm --gpu venus --hz 120 --scale 3` + `oneios-display`.
+- **Low-end Windows laptop:** NEVER install Rust, Android NDK, LLVM, or Docker locally. All builds run on GitHub Actions:
+  - `.github/workflows/build-v27-metal.yml` (macOS runner -> `vivo-v27-mali-metal.zip` with `vivo-v27-combined.gpuaddon` + `.cdhashes`).
+  - `.github/workflows/build-v27.yml` (`ubuntu-24.04` runner -> `vivo-v27-runtime-arm64.zip` with `bin/xnuhost`, `bin/oneios-venus`, `bin/mali-vk-probe`, `lib/libvirglrenderer_venus.a`).
+- **PowerShell + ADB rules:**
   - Always use `& 'C:\adb\adb.exe'`.
-  - Write `.sh` scripts locally with `[Text.UTF8Encoding]::new($false)` (UTF-8 no-BOM, LF `\n` via `-replace "`r`n", "`n"`), `adb push` to `/data/local/tmp/staging/`, and run via `su -c "sh ..."`.
-  - In PowerShell, resolve paths with `(Resolve-Path ...).Path` before calling `[IO.File]::ReadAllText` / `WriteAllText`.
-- **Two-tab workflow:** **Tab A** = execute commands; **Tab B** = live `tail -F /data/local/tmp/oneios/logs/xnuhost.log`.
+  - Never leave temporary `.sh` files in the repo root.
+  - Never put `|` or `()` inside `adb shell su -c "..."`; pipe output to PowerShell `Select-String` instead.
+  - Pipe single-quoted here-strings (`@' ... '@ | python -`) for inline Python in PowerShell.
+  - Always deploy `gpuaddon` and `gpuaddon.cdhashes` **together** to `/data/local/tmp/oneios/runtime/kernel/24A446/`.
+
+### Standard Two-Tab Deploy, Boot & Log Workflow
+- **Tab A (Deploy & Boot):**
+```powershell
+$dst = "$env:TEMP\v27-runtime-deploy"
+Remove-Item $dst -Recurse -Force -ErrorAction SilentlyContinue
+Expand-Archive "$env:USERPROFILE\Downloads\vivo-v27-runtime-arm64.zip" $dst -Force
+
+& 'C:\adb\adb.exe' push "$dst\bin\oneios-venus" /data/local/tmp/staging/oneios-venus
+& 'C:\adb\adb.exe' shell su -c "cp /data/local/tmp/staging/oneios-venus /data/local/tmp/oneios/runtime/bin/oneios-venus && chmod 755 /data/local/tmp/oneios/runtime/bin/oneios-venus"
+& 'C:\adb\adb.exe' shell su -c ": > /data/local/tmp/oneios/logs/xnuhost.log"
+& 'C:\adb\adb.exe' shell su -c "VIRGL_LOG_LEVEL=info sh /data/local/tmp/oneios/run-ios27.sh"
+```
+- **Tab B (Log Analysis):**
+```powershell
+$log = & 'C:\adb\adb.exe' shell su -c "cat /data/local/tmp/oneios/logs/xnuhost.log"
+$log | Select-String "vkQueueSubmit|vkWaitSemaphores|vkWaitForFences|vkGetSemaphoreCounterValue|vkSignalSemaphore|SUBMIT_FENCE|RETIRE_FENCE|SLOW op=|oneios-gpu-text|oneios-gpu-report|oneios-venus\[vkr" | Select-Object -Last 80
+```
+- To exit iOS mode: unplug/replug USB and run `pkill -x xnuhost; pkill -x oneios-display`, or hold **Power + Volume Down** (~10s).
 
 ---
 
-## 2. Completed & Verified Milestones
+## 3. Completed & Verified Fixes (Do Not Revert)
 
-### Stage B — Mali-G610 Venus IPC, Metal Addon & Runtime
-- **B1 & B2 (Complete):** Host `virglrenderer` Venus IPC (`oneios-venus --serve` + `xnuhost --gpu venus`) verified live (`Mali-G610 via oneios-venus`, capset 160 bytes).
-- **B3.2a & B3.2b (Complete):** Built via `.github/workflows/build-v27-metal.yml`:
-  - `NativeAdrenoMetal` (`14,766,800` B, `arm64e`, `minos 27.0`, SHA-1 `17d1b3464999b158dba6393d327f5d97b4ea8366`).
-  - `libvulkan_freedreno.dylib` (`1,394,384` B, `arm64e`, `minos 26.0`, SHA-1 `ad727deb2e0913be019fe8d07249b1ce1abdee9c`, Mesa Venus).
-  - `H9ISP.mediacapture` (SHA-1 `ed8930c878f9832b07f3489f2de86294f124d20a`).
-  - Staged as `vivo-v27-combined.gpuaddon` (`7,069,328` B, 3 CDHashes trusted).
-
-### iOS 27.0.1 (`24A446`, `iPhone18,2`) Boot & Fixes
-- **Booted to SpringBoard (CPU/2D fallback):**
-  - Fixed `newfs_apfs` `EBADARCH` (`86`) via explicit `boot-args=` in `config/xnuhost-ios27.conf`.
-  - Bypassed `"Unable to Activate"` via `identity-production-fuses=0`.
-  - Verified Lock Screen, Home Screen, Control Center, Messages, Camera UI, Wi-Fi (`192.168.1.17`), Audio, Haptics, Touch (`8–9 ms`), and `oneios-display` (`120 Hz`).
-- **RAM Upgrade (Complete):** `run-ios27.sh` updated to `--ram 3584M` + `ram-ondemand=1` + `am kill-all` (`jetsam available ~1409 MiB`, `0` kills).
-- **`gpu3d_venus.rs` `map_blob` Fix (Built, Deployed & Verified):**
-  - Fixed `runtime/xnuhost/src/gpu3d_venus.rs` lines `551` and `977` to return pool-relative `off` / `b.off` instead of `pool_pa + off`.
-  - Confirmed `virtio-gpu: command 208 response 1205 status e00002ca` is completely gone.
-- **`oneios-venus` Tracing (Built, Deployed & Verified):**
-  - Enabled `debug_logger` + `CREATE_RES` / `SUBMIT_CMD` tracing in `runtime/xnuhost/tools/oneios_venus.rs`.
+1. **`0111-icd-entry.patch` & `--no-metal-rt` (`build-v27-metal.yml`, `metal2vulkan` `624bab3`):** Rebased onto `trace-metal-vulkan-init.patch`; `NativeAdrenoMetal` + `libvulkan_freedreno.dylib` (`vn_renderer_darwin.c`) load cleanly (`code signature ... error 0`, `library validation ... error 0`).
+2. **Venus `dma_buf` Allocation (`tools/v27/build-venus-lib.sh`, `5b07b0e`):** Patched `vkr_device_memory.c` with `#elif defined(__ANDROID__)` using `/dev/dma_heap/system` (`ONEIOS_DMA_HEAP_IOCTL_ALLOC`). Verified `CREATE_RES blob_id=9 ok=true fd_type=0`.
+3. **Venus GPU Pool Expansion (`runtime/xnuhost/src/session/board.rs`, `2dc7bf1`):** `MEDIA_POOL_BYTES = 16 << 20`, Venus `pool_bytes = (64 << 20) - media_bytes` (`48 MiB`, or `64 MiB` with `--encoder off`). Fixed `venus_host pool: exhausted` / `OutOfMemory(Host)`.
+4. **`VENUS_POOL_FD` & `map_blob` Offset (`gpu3d_venus.rs`, `0273fc1`, `41e7374`):** Shared `xnuhost-ram` mapping (`fd_type == 2`) + pool-relative `map_blob` offsets.
+5. **Venus IPC & `vkr_queue.c` Diagnostics (`oneios_venus.rs` `fa44eb1`, `build-venus-lib.sh` `9cd47db`):** Logs `RETIRE_FENCE` (`ring > 0`), `SUBMIT_FENCE`, `SLOW op=` (`>= 50 ms`), plus `vkQueueSubmit` / `vkWaitSemaphores` / `vkWaitForFences` / `vkGetSemaphoreCounterValue` / `vkSignalSemaphore` details.
 
 ---
 
-## 3. Current Active Blocker (Handed Off to Codex)
+## 4. Current Active Blocker & Audit Findings
 
-### `backboardd` Aborts in Mesa Venus `vn_CreateInstance` (`expired ring alive status`)
-- **Verified live trace from `xnuhost.log`:**
-  - `AGXAccelerator type 0x4149 -> 0, AGXDeviceUserClient` succeeds for `backboardd`.
-  - `oneios-venus: CREATE_RES ctx=1 res=3 blob_id=0 size=131072 ok=true fd_type=1 fd=6 map_info=1`
-  - `oneios-venus: CREATE_RES ctx=1 res=4 blob_id=0 size=8192 ok=true fd_type=1 fd=6 map_info=1`
-  - `oneios-venus: SUBMIT_CMD ctx=1 size=160 ok=true`
-  - `virglrenderer` (`vkr_log`) emits **0 errors**.
-  - ~8 s later, `backboardd` aborts (`SIGABRT`) inside `libvulkan_freedreno.dylib`:
-    - `0x32b10` (`vn_CreateInstance`) → `0x1c830` (`stuck in %s wait with iter at %d`) → `0xb6b14` (`aborting on expired ring alive status at iter %d`).
-  - After 3 `backboardd` crashes, `launchd` invokes `devicerecoverytool` and shuts down (`exit 4`).
-- **Suspects under audit by Codex:**
-  1. `gpu3d_venus.rs` `mmap(MAP_SHARED | MAP_FIXED)` over `pool_host` inside `m.fd` KVM memory slot vs `mem.rs` / `board.rs` (`KVM_SET_USER_MEMORY_REGION`, `VENUS_POOL_FD`).
-  2. `0024-gpu-pool.patch` / `OneiOSAdreno.cpp` guest cacheability vs host `MAP_SHARED` memfd on ARM64.
-  3. `tools/v27/vn_renderer_darwin.c`, `oneios_venus.rs`, and `virglrenderer/src/venus/vkr_ring.c` (`VK_RING_STATUS_ALIVE_BIT_MESA` / ring notify mismatch).
+- **Symptom:** Guest processes (`backboardd[63]`, `cameracaptured[61]`, `iconservicesagen[202]`, `SpringBoard[30]`, etc.) fail Metal init after 10 s with `no-device device: Vulkan(VkResultCode(2))` (`VK_TIMEOUT` in `prime.rs::batch()`), even though `ring=1` fences retire immediately and `SLOW op=` is 0.
+- **Root causes uncovered by [docs/vivo-v27-audit.md](vivo-v27-audit.md):**
+  1. **`ram_fd` vs `dma_buf` split-brain (`gpu3d_venus.rs:728-745` vs `task.rs:77-81`):** iOS guest tasks only map `ram_fd`. `xnuhost`'s `mmap(MAP_FIXED)` over `pool_host` only updates `xnuhost`'s VA, so guest CPU memory (`ram_fd`) and Mali-G610 GPU memory (`dma_buf`) are disconnected.
+  2. **Dual-allocator pool collision + `munmap` hole (`gpu3d_venus.rs:728,761` vs `vkr_context.c:354-396`):** `vkr_shm_pool` (`0..48 MiB`) and `IpcConn.pool` (`2..48 MiB`) overlap, and `conn_destroy_blob` unmaps `pool_host` without restoring `ram_fd`.
+  3. **`vn_renderer_darwin.c` sync/capset bugs:** `dw_submit` sets `s->value` prematurely, `dw_wait` ignores `wait_any`/`sync_values`, `dw_bo_flush`/`invalidate` are no-ops, and `vn_renderer_create_darwin` zeroes capset fields past `caps[0..3]`.
 
 ---
 
-## 4. Stage C Roadmap (After Venus Ring & Camera Preview Are Verified)
-1. **Camera preview (`H9ISP.mediacapture`):** Re-verify once Metal/CoreAnimation is live.
-2. **Dynamic Island & Device Identity:** `Vivo V27 5G` / selectable iPhone model ID (`identity-*`, `artwork-subtype`, `corner-radius`).
-3. **Vivo FlashCharge wattage bridge:** Expose real charging wattage/status to `ONEIOS BATTERY`.
-4. **Shared Android ↔ iOS storage:** Safe shared folder bridge.
-5. **Toggleable rootless Jailbreak (`jb=0/1`) + 1-tap Vivo V27 Manager APK.**
+## 5. Immediate Next Steps & Stage C Roadmap
+
+1. **Test `9cd47db` (`build-v27.yml` run `49097217816`)** via Tab A/Tab B to verify exact `vkQueueSubmit` vs `vkWaitSemaphores` errors.
+2. **Fix the Venus memory & sync contract** per [docs/vivo-v27-audit.md](vivo-v27-audit.md) (resolve `ram_fd`/`dma_buf` split-brain + disjoint pool + `vn_renderer_darwin.c` sync/flush/capset).
+3. **Once `frames > 0` renders:** Debug silent speaker (`oneios-audio` / `AAudio` routing) and black Camera viewfinder (`cameracaptured` / `H9ISP.mediacapture` / `oneios-camera`).
+4. **Stage C Wishlist:** RAM tuning (`7422 MiB` host, `2560 MiB` guest) + safe Android trim, Dynamic Island + `Vivo V27 5G` identity, Vivo FlashCharge wattage bridge, Android ↔ iOS shared storage, and toggleable rootless Jailbreak (`jb=0/1`) + Manager APK.

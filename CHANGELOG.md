@@ -1,0 +1,53 @@
+# Changelog
+
+All notable changes to the **OneiOS Vivo V27 5G (`V2231`, `MT6886`, Mali-G610 MC4)** port are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## [Unreleased]
+
+### Added
+- Full project architecture and workflow audit in `docs/vivo-v27-audit.md` identifying root causes of repeated debugging loops (`ram_fd` vs `dma_buf` split-brain memory, `drm-host-pool` allocator collision + `munmap` VA hole, and `vn_renderer_darwin.c` sync/capset bugs).
+- `CHANGELOG.md` tracking all Vivo V27 port commits and milestones.
+- `vkr_queue.c` queue/semaphore diagnostic logging in `tools/v27/build-venus-lib.sh` (`9cd47db`) covering `vkQueueSubmit`, `vkQueueSubmit2`, `vkWaitForFences`, `vkGetSemaphoreCounterValue`, `vkWaitSemaphores`, and `vkSignalSemaphore`.
+
+### Changed
+- Synchronized `docs/vivo-v27.md`, `docs/vivo_v27_context_handoff.md`, `AGENTS.md`, `CLAUDE.md`, and `README.md` to reflect current `2026-12-13` state (`9cd47db`).
+
+## [2026-12-10] — Venus Pool Expansion, `dma_heap` Allocation & Fence Tracing
+
+### Added
+- `runtime/xnuhost/tools/oneios_venus.rs` (`fa44eb1`): logged `RETIRE_FENCE` (`ring > 0`), `SUBMIT_FENCE`, and `SLOW op=` (`>= 50 ms`) IPC operations while suppressing fast `SUBMIT_CMD` spam.
+- `tools/v27/build-venus-lib.sh` (`5b07b0e`): patched `external/virglrenderer/src/venus/vkr_device_memory.c` with `#elif defined(__ANDROID__)` allocator using `/dev/dma_heap/system` (`ONEIOS_DMA_HEAP_IOCTL_ALLOC`) in place of the disabled `minigbm` stub.
+
+### Changed
+- `runtime/xnuhost/src/session/board.rs` (`2dc7bf1`): expanded Venus GPU pool within the 64 MiB kernel window (`MEDIA_POOL_BYTES = 16 << 20`, Venus `pool_bytes = (64 << 20) - media_bytes` for 48 MiB with encoder or 64 MiB with `--encoder off`).
+
+## [2026-12-09] — `metal2vulkan` `624bab3` (`--no-metal-rt`) & ICD Loader Fixes
+
+### Changed
+- `.github/workflows/build-v27-metal.yml` (`7bfc497`): switched Mali-G610 Metal build to `--no-metal-rt` (`metal2vulkan` `624bab3` `vk12-floor`).
+- Stubbed RT-only weak symbols to `nullptr` when linking `624bab3` (`845c490`) and added `vk_icdGetInstanceProcAddr` support in `open_loader` (`9228333`).
+- Rebased `0111-icd-entry.patch` onto `trace-metal-vulkan-init.patch` with LF line endings and trailing newline (`e2a831c`, `66dceed`, `879c936`).
+- Added and refined `tools/v27/patch-mali-metal-floor.py` for Mali-G610 unsupported Vulkan features (`8499a49`, `955aec8`, `ab2ec05`, prior to the `--no-metal-rt` switch).
+
+## [2026-12-08] — `VENUS_POOL_FD`, `map_blob` Offset Fix & iOS 27.0.1 Image Build
+
+### Added
+- `docs/vivo-v27.md` (`0273fc1`) and `docs/vivo_v27_context_handoff.md` documenting Vivo V27 5G status and handoff context.
+- Cloud workflow to build iOS 27.0.1 (`24A446`, `iPhone18,2`) image set with `--no-fairplay --no-sapd --no-camera --scale 3` (`0a81ccb`, `6ee4842`).
+- `oneios_venus.rs`: enabled `virglrenderer` `debug_logger` (`58295e7`) and `CREATE_RES` / `SUBMIT_CMD` tracing (`6301e39`).
+
+### Fixed
+- `runtime/xnuhost/src/gpu3d_venus.rs` (`0273fc1`): returned pool-relative `off` / `b.off` in `map_blob` instead of `pool_pa + off` (`> 4 GiB`), eliminating `CMD_RESOURCE_MAP_BLOB` (`0x208`) `0x1205` / `e00002ca` failures.
+- `runtime/xnuhost/src/gpu3d_venus.rs` (`9c5e798`, `83b152f`, `41e7374`): fixed `blob_flags` mask, logged ring rejects, initialized `IpcBlob` `ctx` / `in_ram_pool`, and matched `fd_type == 2` (`VIRGL_RESOURCE_FD_SHM`) for `VENUS_POOL_FD` shared `xnuhost-ram` mapping.
+
+### Changed
+- Archived upstream S24 Ultra/Xclipse docs into `docs/archive/` and added fast-context rules (`ecf4051`).
+
+## [2026-12-07] — Darwin Mesa Venus ICD & Combined Mali Metal/Camera `gpuaddon`
+
+### Added
+- `.github/workflows/build-v27-metal.yml` (`f263f56`, `451a375`, `0d6bba5`): macOS workflow building `libvulkan_virtio.dylib` (substituted as `libvulkan_freedreno.dylib`), `NativeAdrenoMetal.bundle`, `H9ISP.mediacapture`, and `vivo-v27-combined.gpuaddon`.
+- `tools/v27/vn_renderer_darwin.c` & `tools/v27/build-venus-icd.sh` (`f91d2a6`, `e04029b`, `b86131e`, `c3af3ec`, `f2a448c`): Darwin IOKit VirtIO-GPU Venus renderer backend (`IOAcceleratorES` type `0x4149`, `'NTNL'` `0x7200` tunnel) and Mesa iOS cross-build with `weak_import` and `dynamic_lookup`.
+- macOS guest workflow foundation for `H9ISP` camera and Mesa Venus ICD (`785056f`, `80ca6f1`).

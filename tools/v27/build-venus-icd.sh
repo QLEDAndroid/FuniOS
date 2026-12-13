@@ -139,6 +139,27 @@ new_prop = """   /* VK_EXT_map_memory_placed */
 #endif"""
 assert old_prop in pd_s, "vn_physical_device.c minPlacedMemoryMapAlignment anchor not found"
 pd_s = pd_s.replace(old_prop, new_prop, 1)
+
+old_extbuf = """   VkExternalMemoryProperties *props =
+      &pExternalBufferProperties->externalMemoryProperties;
+   if (!(pExternalBufferInfo->handleType & supported_handle_types)) {"""
+new_extbuf = """   VkExternalMemoryProperties *props =
+      &pExternalBufferProperties->externalMemoryProperties;
+#ifdef __APPLE__
+   if (pExternalBufferInfo->handleType ==
+       VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT) {
+      props->externalMemoryFeatures =
+         VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
+      props->exportFromImportedHandleTypes = 0;
+      props->compatibleHandleTypes =
+         VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+      return;
+   }
+#endif
+   if (!(pExternalBufferInfo->handleType & supported_handle_types)) {"""
+assert old_extbuf in pd_s, "vn_physical_device.c external buffer props anchor not found"
+pd_s = pd_s.replace(old_extbuf, new_extbuf, 1)
+
 pd_p.write_text(pd_s)
 
 # Filter VK_EXT_external_memory_host before forwarding vkCreateDevice to host renderer
@@ -157,7 +178,17 @@ new_blk = """   if (app_exts->EXT_pci_bus_info) {
       block_exts[block_count++] = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
    }"""
 assert old_blk in dev_s, "vn_device.c EXT_pci_bus_info anchor not found"
-dev_p.write_text(dev_s.replace(old_blk, new_blk, 1))
+dev_s = dev_s.replace(old_blk, new_blk, 1)
+
+old_fix = """   if (app_exts->KHR_external_memory_fd ||
+       app_exts->EXT_external_memory_dma_buf || has_wsi) {"""
+new_fix = """   if (app_exts->EXT_external_memory_host ||
+       app_exts->KHR_external_memory_fd ||
+       app_exts->EXT_external_memory_dma_buf || has_wsi) {"""
+assert old_fix in dev_s, "vn_device.c fix_create_info anchor not found"
+dev_s = dev_s.replace(old_fix, new_fix, 1)
+
+dev_p.write_text(dev_s)
 
 # Implement host-pointer import + vkGetMemoryHostPointerPropertiesEXT in vn_device_memory.c
 dm_p = root / "src/virtio/vulkan/vn_device_memory.c"

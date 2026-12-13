@@ -1,6 +1,7 @@
 # Vivo V27 5G (`V2231`) — iOS 27.0.1 (`24A446`) Project Handoff
 
-**Last updated:** `2026-12-13` (post-`522c929` `VK_TIMEOUT` verification; `IOSurface` + guest-RAM pool + `op 5` fix batch)  
+**Last updated:** `2026-12-13` (`526247d` boot verified pool + `op 5` fixed; `HOST_ALLOCATION_BIT_EXT` external buffer properties fix queued)  
+**Latest Checkpoint:** `526247d` live boot on `10DD6F0C9T0010U` confirmed `CREATE_GUEST_RES` (`24/24 ok=true`), `exhausted=0`, `0xe00002c2=0`, and `refusals +0`; remaining `NotRepresentable` in `metal2vulkan` fixed in `tools/v27/build-venus-icd.sh` (`vn_GetPhysicalDeviceExternalBufferProperties` + `vn_device_fix_create_info`), `.agents/` ignored in `.gitignore`.  
 **Related:** [Status](vivo-v27.md) · [Architecture Audit](vivo-v27-audit.md) · [Changelog](../CHANGELOG.md)
 
 ---

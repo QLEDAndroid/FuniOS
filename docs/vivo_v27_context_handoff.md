@@ -1,7 +1,7 @@
 # Vivo V27 5G (`V2231`) — iOS 27.0.1 (`24A446`) Project Handoff
 
-**Last updated:** `2026-12-13` (`db17cb8` verified `NotRepresentable=0`; controlq barrier + `VN_PERF_NO_*_FEEDBACK` + `oneios_last_synced` queued)  
-**Latest Checkpoint:** `db17cb8` live boot on `10DD6F0C9T0010U` confirmed `NotRepresentable=0`, `1080x2400` `IOSurface` import (`20 MiB`), and `backboardd` `frames +6` (`4.58 ms` mean). Added `dw_sync_controlq` barrier (`vn_renderer_darwin.c`), `VN_PERF_NO_*_FEEDBACK` (`build-venus-icd.sh`), and `oneios_last_synced` sync guard (`build-venus-lib.sh`).  
+**Last updated:** `2026-12-13` (`2ac7ed9` Lock Screen verified on Vivo V27; `build-v27-metal.yml` ICD-only cache fast path added)  
+**Latest Checkpoint:** Trimmed 300s boot of `2ac7ed9` on `10DD6F0C9T0010U` rendered the **iOS 27 Lock Screen** (`Sun Dec 13`, `100%` green battery, dim `6:44` clock, flashlight/camera buttons, home bar; `0` `NotRepresentable`, `0` `invalid res_id`, `shadow_sync from_gpu` `dirty_pages=2550`). Host `MemAvailable` dipped to `297 MiB` with `4008 MiB` swap used (`+211,666` swap-ins), so `--mem 2048` is recommended next. `.github/workflows/build-v27-metal.yml` now caches `oneios-tool` and `NativeAdrenoMetal.bundle` + `out/userland/camera` for fast ICD-only rebuilds (`force_full_metal: false`).  
 **Related:** [Status](vivo-v27.md) · [Architecture Audit](vivo-v27-audit.md) · [Changelog](../CHANGELOG.md)
 
 ---
@@ -79,6 +79,6 @@ $log | Select-String "vkQueueSubmit|vkWaitSemaphores|vkWaitForFences|vkGetSemaph
 
 ## 5. Immediate Next Steps & Stage C Roadmap
 
-1. **Test fresh CI builds on Vivo V27** (deploy BOTH `xnuhost` + `oneios-venus` from `vivo-v27-runtime-arm64.zip` AND `vivo-v27-combined.gpuaddon` + `.cdhashes` from `vivo-v27-mali-metal.zip`) and inspect `xnuhost.log` (`CREATE_GUEST_RES`, `guest_external`, zero `surface import refused`, zero `venus_host pool: exhausted`, and visible `oneios-display` frames).
-2. **Once `frames > 0` renders:** Debug silent speaker (`oneios-audio` / `AAudio` routing) and black Camera viewfinder (`cameracaptured` / `H9ISP.mediacapture` / `oneios-camera`).
-3. **Stage C Wishlist:** RAM tuning (`7422 MiB` host, `2560 MiB` guest) + safe Android trim, Dynamic Island + `Vivo V27 5G` identity, Vivo FlashCharge wattage bridge, Android ↔ iOS shared storage, and toggleable rootless Jailbreak (`jb=0/1`) + Manager APK.
+1. **Test `--mem 2048` & Lock Screen -> Home Screen transition:** Check `host MemAvailable > 300 MiB` without `zram0` unlock/thrash, inspect why Lock Screen `6:44` clock rendered dim while `Sun Dec 13`/icons/status bar rendered crisp white (`MercuryPosterExtension` / `tiann/iDroid@948f5bd` patches `0022`/`0028`/`0034` / `boot-gpu.sh` flags), and verify touch swipe to Home Screen.
+2. **Stage B Audio & Camera:** Debug silent speaker (`oneios-audio` / `AAudio` routing) and black Camera viewfinder (`cameracaptured` / `H9ISP.mediacapture` / `oneios-camera`).
+3. **Stage C Wishlist:** RAM tuning (`7422 MiB` host, `2048–2560 MiB` guest) + safe Android trim, Dynamic Island + `Vivo V27 5G` identity, Vivo FlashCharge wattage bridge, Android ↔ iOS shared storage, App Store sign-in + download/install (`tools/sapd` + `denialofgravity/ios-redfin` `libmescal.m` / `sapd-wrap` / fresh-vnode re-sign), and toggleable rootless Jailbreak (`jb=0/1`) + Manager APK.

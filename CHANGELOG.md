@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+- **Faster Mali Metal CI & ICD-only fast repack (`.github/workflows/build-v27-metal.yml`):**
+  - Added `actions/cache@v4` for `oneios-tool`, `~/.cargo/{registry,git}`, and the prebuilt `NativeAdrenoMetal.bundle` + `out/userland/camera` (`metal-cache`), plus a `force_full_metal` boolean dispatch input (`default: false`).
+  - On `metal-cache` hits (`!force_full_metal`), skips `brew install llvm ...`, `rustup`, `UniXNU`/unused reference clones, and Metal/Camera rebuilds; rebuilds `libvulkan_virtio.dylib` (`mesa-droidvm`), injects it as `libvulkan_freedreno.dylib`, and repacks `vivo-v27-combined.gpuaddon` + `.cdhashes` via `oneios-tool ios addon`.
+
+### Verified
+- **iOS 27 Lock Screen live on Vivo V27 (`2ac7ed9`, trimmed 300s boot on `10DD6F0C9T0010U`):**
+  - Safe Android trim (`am kill-all` + `drop_caches`) raised host `free` from `78 MiB` to `1391 MiB` (`MemAvailable 3098 MiB`); reached Apple boot logo (`boot_trim_240s.png`, `22616` B) and full **iOS 27 Lock Screen** (`boot_trim_300s.png`, `50445` B: `Sun Dec 13`, `100%` green battery, dim `6:44` clock, flashlight/camera buttons, home bar).
+  - Host `MemAvailable` still dipped to `297 MiB` around `270s`, triggering `unlocked by the valve` and `+211,666` swap-ins / `+614,891` swap-outs (`zram0` swap used `2461 -> 4008 MiB`); testing `--mem 2048` next is recommended.
+
 ### Fixed
 - **Guest-RAM BO creation barrier & Venus feedback/shadow-sync fix (`tools/v27/vn_renderer_darwin.c`, `tools/v27/build-venus-icd.sh`, `tools/v27/build-venus-lib.sh`):**
   - Confirmed on `db17cb8` live Vivo V27 boot (`10DD6F0C9T0010U`): `NotRepresentable` dropped to `0`, `1080x2400` `IOSurface` imports (`10584064` / `10444800` B) succeeded (`wired IOSurface 2 (20 MiB)`), `backboardd` submitted `frames +6` (`4.58 ms` mean, `refusals +0`), and `oneios-display` accepted `swap 1..4`; identified two remaining bugs causing `invalid res_id 26/29` and `zero 2, drawn 0`.

@@ -16,6 +16,10 @@ on:
         description: 'Guest target ("<product> <build>")'
         type: string
         default: 'iPhone18,2 24A446'
+      force_full_metal:
+        description: 'Force full Metal + Camera rebuild (ignore Metal+Camera cache)'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -29,6 +33,33 @@ jobs:
 
       - name: Fix script permissions
         run: git grep -zIl -e '^#!' | xargs -0 -r chmod +x
+
+      - name: Cache oneios-tool
+        id: tool-cache
+        uses: actions/cache@v4
+        with:
+          path: tools/oneios-tool/target/release/oneios-tool
+          key: ${{ runner.os }}-${{ runner.arch }}-oneios-tool-${{ hashFiles('tools/oneios-tool/**') }}
+
+      - name: Cache prebuilt Metal + Camera bundle
+        id: metal-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            out/v27-metal/NativeAdrenoMetal.bundle
+            out/userland/camera
+          key: ${{ runner.os }}-${{ runner.arch }}-v27-metal-cam-${{ inputs.target }}-${{ hashFiles('scripts/setup/get-references.sh', 'userland/metal/**', 'userland/camera/**', 'tools/v27/patch-mali-metal-floor.py', 'tools/oneios-tool/crates/oneios-ios/src/metal.rs') }}
+
+      - name: Cache Cargo registry and git
+        if: steps.tool-cache.outputs.cache-hit != 'true' || steps.metal-cache.outputs.cache-hit != 'true' || inputs.force_full_metal
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('tools/oneios-tool/Cargo.lock', 'userland/metal/rt/bridge/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-cargo-
 
       - name: Select Xcode and iPhoneOS SDK
         run: |
@@ -47,20 +78,26 @@ jobs:
           echo "IOS_MIN=$min" >> "$GITHUB_ENV"
           echo "IOS_TARGET=arm64e-apple-ios$min" >> "$GITHUB_ENV"
 
-      - name: Install Meson + Ninja via pip and LLVM (llvm-as) via brew
+      - name: Install Meson + Ninja via pip
         run: |
           set -euo pipefail
           python3 -m venv "$RUNNER_TEMP/py"
           "$RUNNER_TEMP/py/bin/pip" install -q --upgrade pip
           "$RUNNER_TEMP/py/bin/pip" install -q meson ninja mako pyyaml packaging
           echo "$RUNNER_TEMP/py/bin" >> "$GITHUB_PATH"
+
+      - name: Install LLVM and shader tools via brew (full Metal build)
+        if: steps.metal-cache.outputs.cache-hit != 'true' || inputs.force_full_metal
+        run: |
+          set -euo pipefail
           brew install llvm shaderc glslang spirv-tools
           glslc --version
           LLVM_PREFIX=$(brew --prefix llvm)
           echo "$LLVM_PREFIX/bin" >> "$GITHUB_PATH"
           "$LLVM_PREFIX/bin/llvm-as" --version
 
-      - name: Install Rust 1.98.0 + rust-src (for metal2vulkan-rt)
+      - name: Install Rust 1.98.0 + rust-src (when needed)
+        if: steps.tool-cache.outputs.cache-hit != 'true' || steps.metal-cache.outputs.cache-hit != 'true' || inputs.force_full_metal
         run: |
           set -euo pipefail
           rustup toolchain install 1.98.0 --profile minimal
@@ -69,7 +106,14 @@ jobs:
           cargo +1.98.0 --version
           cargo +nightly-2026-11-03 --version
 
-      - name: Fetch pinned sources
+      - name: Fetch pinned sources (ICD-only fast path)
+        if: steps.metal-cache.outputs.cache-hit == 'true' && !inputs.force_full_metal
+        run: |
+          set -euo pipefail
+          scripts/setup/get-references.sh mesa-droidvm
+
+      - name: Fetch pinned sources (full Metal + Camera)
+        if: steps.metal-cache.outputs.cache-hit != 'true' || inputs.force_full_metal
         run: |
           set -euo pipefail
           kernel/fetch.sh Droid-VM-UniXNU
@@ -79,14 +123,41 @@ jobs:
         run: bash tools/v27/build-venus-icd.sh
 
       - name: Build oneios-tool
+        if: steps.tool-cache.outputs.cache-hit != 'true'
         run: cargo build --release --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool
 
+      - name: Repack Combined gpuaddon (ICD-only fast path)
+        if: steps.metal-cache.outputs.cache-hit == 'true' && !inputs.force_full_metal
+        run: |
+          set -euo pipefail
+          TOOL=tools/oneios-tool/target/release/oneios-tool
+          chmod +x "$TOOL"
+          ICD=$(find out/v27-venus -name 'libvulkan_virtio.dylib' -print -quit)
+          [ -s "$ICD" ] || { echo "::error::libvulkan_virtio.dylib not found"; exit 1; }
+          BUNDLE=out/v27-metal/NativeAdrenoMetal.bundle
+          cp -f "$ICD" "$BUNDLE/libvulkan_freedreno.dylib"
+          install_name_tool -id "@loader_path/libvulkan_freedreno.dylib" "$BUNDLE/libvulkan_freedreno.dylib"
+          codesign -f -s - "$BUNDLE/libvulkan_freedreno.dylib"
+          CAM_DIR=$(dirname "$(find out/userland/camera -maxdepth 3 -name 'H9ISP.mediacapture' -print -quit || true)")
+          [ -f "$CAM_DIR/H9ISP.mediacapture" ] || { echo "::error::H9ISP.mediacapture not found in cached out/userland/camera"; exit 1; }
+          echo "Camera dir: $CAM_DIR"
+          "$TOOL" ios addon out/v27-metal/vivo-v27-combined.gpuaddon \
+            --metal "$BUNDLE" \
+            --camera "$CAM_DIR"
+          {
+            echo "ICD-only fast repack completed at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "Using cached Metal + Camera with fresh Venus ICD: $ICD"
+            ls -la out/v27-metal/
+          } | tee out/v27-metal-build.log
+
       - name: Stage Metal build and inject Venus ICD
+        if: steps.metal-cache.outputs.cache-hit != 'true' || inputs.force_full_metal
         env:
           ONEIOS_METAL_TARGET: ${{ inputs.target }}
         run: |
           set -euo pipefail
           TOOL=tools/oneios-tool/target/release/oneios-tool
+          chmod +x "$TOOL"
           BUILD_ID="${ONEIOS_METAL_TARGET##* }"
           "$TOOL" build guest metal --no-metal-rt --build "$BUILD_ID" --out out/v27-metal --component stage
 
@@ -109,19 +180,23 @@ jobs:
           grep -n "libvulkan_freedreno" out/metal/root/scripts/build-adreno-metal-plugin.py || true
 
       - name: Build metal2vulkan-rt + NativeAdrenoMetal.bundle + gpuaddon
+        if: steps.metal-cache.outputs.cache-hit != 'true' || inputs.force_full_metal
         env:
           ONEIOS_METAL_TARGET: ${{ inputs.target }}
           JOBS: '4'
         run: |
           set -euo pipefail
           TOOL=tools/oneios-tool/target/release/oneios-tool
+          chmod +x "$TOOL"
           BUILD_ID="${ONEIOS_METAL_TARGET##* }"
           "$TOOL" build guest metal --no-metal-rt --build "$BUILD_ID" --out out/v27-metal --component plugin,finish,addon 2>&1 | tee out/v27-metal-build.log
 
       - name: Build Camera + Combined Mali Metal & Camera gpuaddon
+        if: steps.metal-cache.outputs.cache-hit != 'true' || inputs.force_full_metal
         run: |
           set -euo pipefail
           TOOL=tools/oneios-tool/target/release/oneios-tool
+          chmod +x "$TOOL"
           bash userland/camera/build.sh
           CAM_DIR=$(dirname "$(find out -maxdepth 4 -name 'H9ISP.mediacapture' -print -quit)")
           echo "Camera dir: $CAM_DIR"

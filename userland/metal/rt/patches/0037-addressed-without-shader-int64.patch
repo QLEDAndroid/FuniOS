@@ -1,0 +1,2077 @@
+diff --git a/crates/metal2vulkan/src/device/derive.rs b/crates/metal2vulkan/src/device/derive.rs
+index be4654f..2ce750e 100644
+--- a/crates/metal2vulkan/src/device/derive.rs
++++ b/crates/metal2vulkan/src/device/derive.rs
+@@ -145,8 +145,7 @@ impl Device {
+     }
+ }
+ 
+-/// The identity domains come as a pair, and need device addresses and 64-bit integers: a
+-/// pointer is a 64-bit device address.
++/// The identity domains come as a pair, and need device addresses (`BufferDeviceAddress`).
+ fn identity_domains(desc: &DeviceDescription, policy: &DevicePolicy) -> Result<(), Error> {
+     let pointers = policy.pointer_domain == PointerDomain::Identity;
+     let handles = policy.handle_domain == HandleDomain::Identity;
+@@ -157,9 +156,8 @@ fn identity_domains(desc: &DeviceDescription, policy: &DevicePolicy) -> Result<(
+             },
+         ));
+     }
+-    let needs = [VkFeature::BufferDeviceAddress, VkFeature::ShaderInt64];
+-    if pointers && !needs.iter().all(|&f| desc.has(f)) {
+-        let all = needs.iter().map(|&f| Capability::Feature(f)).collect();
++    if pointers && !desc.has(VkFeature::BufferDeviceAddress) {
++        let all = vec![Capability::Feature(VkFeature::BufferDeviceAddress)];
+         return Err(Unsupported::needs_any_of(Feature::IdentityDomains, vec![all]).into());
+     }
+     Ok(())
+@@ -170,9 +168,12 @@ fn derive_fields(desc: &DeviceDescription, policy: &DevicePolicy) -> ProfileFiel
+     let ext = |e: VkExtension| desc.extensions.contains(&e);
+     let api = desc.api_version;
+ 
+-    // Memory's A/F split: Profile A needs device addresses and 64-bit integers; scalar block layout
+-    // is required only where an emitted type needs it, so it does not select the profile.
+-    let buffer_access = if has(VkFeature::BufferDeviceAddress) && has(VkFeature::ShaderInt64) {
++    // Memory's A/F split: Profile A under resident tables needs device addresses and 64-bit
++    // integers; the identity domains reach device addresses without `shaderInt64` using `(lo, hi)`
++    // `uvec2` words and `OpBitcast`.
++    let buffer_access = if has(VkFeature::BufferDeviceAddress)
++        && (policy.pointer_domain == PointerDomain::Identity || has(VkFeature::ShaderInt64))
++    {
+         BufferAccess::Addressed
+     } else {
+         BufferAccess::Floor
+diff --git a/crates/metal2vulkan/src/lower/access/absent.rs b/crates/metal2vulkan/src/lower/access/absent.rs
+index e9c1883..2b57a5b 100644
+--- a/crates/metal2vulkan/src/lower/access/absent.rs
++++ b/crates/metal2vulkan/src/lower/access/absent.rs
+@@ -32,7 +32,6 @@ use crate::error::Error;
+ use crate::lower::emit::EmitCx;
+ use crate::lower::select::SelectCx;
+ use crate::memory::leaf::k32;
+-use crate::memory::roots::k64;
+ use crate::memory::views::{self, View};
+ use crate::pipeline::facts::RuntimeFact;
+ use crate::pipeline::sym::{PushField, ResourceKind, ResourceSlot, Stage, SyntheticBinding};
+@@ -238,13 +237,7 @@ pub fn status_word(
+         return views::word_ptr(fb, view, word);
+     }
+     let status = cx.push_field(fb, PushField::ExecutionStatusAddress)?;
+-    let address = match w.byte_offset() {
+-        0 => status,
+-        at => {
+-            let off = k64(fb, u64::from(at))?;
+-            fb.binary(BinOp::IAdd, status, off)?
+-        }
+-    };
++    let address = super::psb::add_const(fb, status, u64::from(w.byte_offset()))?;
+     let u32_ty = fb.module().ty(SType::Int {
+         width: 32,
+         signed: false,
+diff --git a/crates/metal2vulkan/src/lower/access/copy.rs b/crates/metal2vulkan/src/lower/access/copy.rs
+index 21f9b54..1545d39 100644
+--- a/crates/metal2vulkan/src/lower/access/copy.rs
++++ b/crates/metal2vulkan/src/lower/access/copy.rs
+@@ -811,14 +811,29 @@ fn base_live<'a>(
+     })
+ }
+ 
+-/// `d` as a `u64` displacement from a wide base (`None` for 0).
+-fn wide_delta(fb: &mut FunctionBuilder<'_>, d: Delta) -> BResult<Option<SValue>> {
++/// `d` as a 64-bit displacement from wide base `base` (`uvec2` or `u64`, `None` for 0).
++fn wide_delta(
++    fb: &mut FunctionBuilder<'_>,
++    base: SValue,
++    d: Delta,
++) -> BResult<Option<SValue>> {
++    let words = psb::is_words(fb, base)?;
+     Ok(match d {
+         Delta::Const(0) => None,
+-        Delta::Const(c) => Some(psb::k64(fb, u64::from(c))?),
++        Delta::Const(c) => Some(psb::k_addr(fb, words, u64::from(c))?),
+         Delta::Value(v) => {
+-            let u64_ = u64_ty(fb)?;
+-            Some(fb.convert(ConvOp::UConvert, v, u64_)?)
++            if words {
++                let z = k32(fb, 0)?;
++                let f = crate::lower::arith::wide::wide_form(64, 1);
++                Some(crate::lower::arith::wide::join(
++                    fb,
++                    f,
++                    crate::lower::arith::wide::Pair { lo: v, hi: z },
++                )?)
++            } else {
++                let u64_ = u64_ty(fb)?;
++                Some(fb.convert(ConvOp::UConvert, v, u64_)?)
++            }
+         }
+         Delta::Wide(v) => Some(v),
+     })
+@@ -918,7 +933,7 @@ pub fn read(
+             blob::load_at(cx, fb, &leaf, off)
+         }
+         Base::Wide { b, .. } => {
+-            let d = wide_delta(fb, d)?;
++            let d = wide_delta(fb, b.at, d)?;
+             match dynamic::wide_at(fb, b, d, &leaf, None)? {
+                 Some(v) => Ok(v),
+                 None => Err(cx.fail("a wide load without a value")),
+@@ -949,7 +964,7 @@ pub fn write(
+         }
+         Base::Blob { .. } => Err(cx.fail("a memory intrinsic writes the constant blob")),
+         Base::Wide { b, .. } => {
+-            let d = wide_delta(fb, d)?;
++            let d = wide_delta(fb, b.at, d)?;
+             dynamic::wide_at(fb, b, d, &leaf, Some(v)).map(|_| ())
+         }
+     }
+@@ -1330,7 +1345,17 @@ pub fn emit<'c>(
+             // is read before any overlapping unit is written.
+             let d = position(cx, fb, dst, overlap)?;
+             let s = position(cx, fb, src, overlap)?;
+-            let forward = fb.binary(BinOp::ULessThanEqual, d, s)?;
++            let forward = if psb::is_words(fb, d)? {
++                crate::lower::arith::wide::int_compare(
++                    fb,
++                    crate::air::ir::IntPredicate::Ule,
++                    crate::lower::arith::wide::wide_form(64, 1),
++                    d,
++                    s,
++                )?
++            } else {
++                fb.binary(BinOp::ULessThanEqual, d, s)?
++            };
+             let (step, e) = (op.unit, Ends { dst, from });
+             let then: ArmFn<'_, EmitCx<'c>> = Box::new(move |fb, cx| {
+                 span_copy(cx, fb, e, step, n, tail, false)?;
+diff --git a/crates/metal2vulkan/src/lower/access/dynamic.rs b/crates/metal2vulkan/src/lower/access/dynamic.rs
+index 36c2a3d..d99c877 100644
+--- a/crates/metal2vulkan/src/lower/access/dynamic.rs
++++ b/crates/metal2vulkan/src/lower/access/dynamic.rs
+@@ -101,6 +101,7 @@ use crate::budget::Meter;
+ use crate::device::profile::BufferAccess;
+ use crate::device::requirements::VkFeature;
+ use crate::error::{Capability, Error, Feature, LowerFamily, Unsupported};
++use crate::lower::arith::wide::{self, Pair};
+ use crate::lower::arith::{Form, Held};
+ use crate::lower::emit::EmitCx;
+ use crate::lower::select::SelectCx;
+@@ -117,7 +118,7 @@ use crate::spirv::ids::{DemoteTy, TypeId, Value as SValue};
+ use crate::spirv::ir::{AtomicOp, BinOp, ConvOp, Scope, Semantics, Type as SType};
+ 
+ use super::local::{self, Home, LocalAccess};
+-use super::psb::PsbMem;
++use super::psb::{self, PsbMem};
+ use super::{
+     is_ptr_ty, not_lowered, operand, refuse, slot_root, static_roots, Access, AccessPlan,
+     BufferReach, IndexForm, SideReach, Target, WideGepTerms,
+@@ -475,7 +476,8 @@ pub fn lowered_pointer(cx: &SelectCx<'_>, v: Value) -> Result<Option<DemoteTy>,
+         return Err(refuse());
+     }
+     Ok(Some(match super::identity(cx.profile) {
+-        true => DemoteTy::Address,
++        true if cx.profile.fields().leaf.int64 => DemoteTy::Address,
++        true => DemoteTy::AddressWords,
+         false => DemoteTy::FatPtr { wide: true },
+     }))
+ }
+@@ -596,14 +598,16 @@ fn pointer_leaf(
+         return Err(refuse());
+     }
+     let align = align.map_or(1, |a| a.bytes());
++    let held = if cx.profile.fields().leaf.int64 {
++        Held::Int {
++            bits: 64,
++            container: 64,
++        }
++    } else {
++        Held::Wide { bits: 64 }
++    };
+     Ok(Leaf {
+-        form: Form {
+-            held: Held::Int {
+-                bits: 64,
+-                container: 64,
+-            },
+-            lanes: 1,
+-        },
++        form: Form { held, lanes: 1 },
+         bytes: 8,
+         path: if align >= 4 {
+             Path::Aligned
+@@ -1017,8 +1021,44 @@ fn u64_ty(fb: &mut FunctionBuilder<'_>) -> BResult<TypeId> {
+     })
+ }
+ 
+-/// The index operand `x` (held in `form`) as its 64-bit value.
+-fn index_u64(fb: &mut FunctionBuilder<'_>, x: SValue, form: IndexForm) -> BResult<SValue> {
++/// The index operand `x` (held in `form`) as a 64-bit value (`uvec2` when `words`, else `u64`).
++fn index_u64(
++    fb: &mut FunctionBuilder<'_>,
++    x: SValue,
++    form: IndexForm,
++    words: bool,
++) -> BResult<SValue> {
++    if words {
++        let f = wide::wide_form(64, 1);
++        let z = k32(fb, 0)?;
++        return match form {
++            IndexForm::Wide => Ok(x),
++            IndexForm::WordZero => wide::join(fb, f, Pair { lo: x, hi: z }),
++            IndexForm::Word => {
++                let s = k32(fb, 31)?;
++                let hi = fb.binary(BinOp::ShiftRightArithmetic, x, s)?;
++                wide::join(fb, f, Pair { lo: x, hi })
++            }
++            IndexForm::Narrow { bits } => {
++                let s = k32(fb, 32 - u32::from(bits))?;
++                let up = fb.binary(BinOp::ShiftLeftLogical, x, s)?;
++                let v = fb.binary(BinOp::ShiftRightArithmetic, up, s)?;
++                let k31 = k32(fb, 31)?;
++                let hi = fb.binary(BinOp::ShiftRightArithmetic, v, k31)?;
++                wide::join(fb, f, Pair { lo: v, hi })
++            }
++            IndexForm::Bool => {
++                let ones = psb::words_const(fb, u64::MAX)?;
++                let zero = psb::words_const(fb, 0)?;
++                fb.select(x, ones, zero)
++            }
++            IndexForm::BoolZero => {
++                let one = psb::words_const(fb, 1)?;
++                let zero = psb::words_const(fb, 0)?;
++                fb.select(x, one, zero)
++            }
++        };
++    }
+     let u64_ = u64_ty(fb)?;
+     match form {
+         IndexForm::Wide => Ok(x),
+@@ -1059,10 +1099,10 @@ fn wide_of(cx: &EmitCx<'_>, fb: &mut FunctionBuilder<'_>, parts: [SValue; 4]) ->
+ }
+ 
+ /// The fields of wide pointer value `p`: `[root, at, host, size]`; under the identity domains
+-/// `[0, p, 0, 0]`, the constant zeros folding where they are used ([`add64`]).
++/// `[0, p, 0, 0]`, the constant zeros folding where they are used (`psb::add_addr`).
+ fn fields(cx: &EmitCx<'_>, fb: &mut FunctionBuilder<'_>, p: SValue) -> BResult<[SValue; 4]> {
+     if cx.plan.families.access.identity {
+-        let zero = k64(fb, 0)?;
++        let zero = psb::k_addr(fb, !cx.plan.families.access.int64, 0)?;
+         return Ok([zero, p, zero, zero]);
+     }
+     Ok([
+@@ -1073,17 +1113,7 @@ fn fields(cx: &EmitCx<'_>, fb: &mut FunctionBuilder<'_>, p: SValue) -> BResult<[
+     ])
+ }
+ 
+-/// `a + b` in `u64`: the other operand where one is the constant 0 (the `host` of an identity
+-/// wide pointer, [`fields`]).
+-fn add64(fb: &mut FunctionBuilder<'_>, a: SValue, b: SValue) -> BResult<SValue> {
+-    if fb.const_scalar(a)? == Some(0) {
+-        return Ok(b);
+-    }
+-    if fb.const_scalar(b)? == Some(0) {
+-        return Ok(a);
+-    }
+-    fb.binary(BinOp::IAdd, a, b)
+-}
++/// A parameter is a wide pointer's entry read in `emit_entry` before any instruction.
+ 
+ /// Count an access through root 0 when `live` holds (always without it): `ResidentMisses += 1`,
+ /// `RESIDENT_MISS` set.
+@@ -1212,11 +1242,11 @@ pub(super) fn wide_at(
+     stored: Option<SValue>,
+ ) -> BResult<Option<SValue>> {
+     let at = match d {
+-        Some(d) => fb.binary(BinOp::IAdd, b.at, d)?,
++        Some(d) => psb::add_addr(fb, b.at, d)?,
+         None => b.at,
+     };
+-    let (aligned, low) = super::psb::split_word(fb, at)?;
+-    let base = add64(fb, b.host, aligned)?;
++    let (aligned, low) = psb::split_word(fb, at)?;
++    let base = psb::add_addr(fb, b.host, aligned)?;
+     let (base, low, inb) = match b.bounds {
+         Some((size, sink)) => {
+             let inb = contain::in_bounds(fb, at, size, u64::from(leaf.bytes))?;
+@@ -1272,18 +1302,12 @@ pub(super) fn atomic_address(
+     if cx.plan.families.access.dynamic.misses {
+         count_miss(cx, fb, root, None)?;
+     }
+-    let word = u64::from(n.max(4));
+-    let mask = k64(fb, !(word - 1))?;
+-    let aligned = fb.binary(BinOp::BitwiseAnd, at, mask)?;
+-    let addr = add64(fb, host, aligned)?;
++    let aligned = psb::align_mask(fb, at, n.max(4))?;
++    let addr = psb::add_addr(fb, host, aligned)?;
+     let byte = if n < 4 {
+-        let three = k64(fb, 3)?;
+-        let low = fb.binary(BinOp::BitwiseAnd, at, three)?;
+-        let u32_ = fb.module().ty(SType::Int {
+-            width: 32,
+-            signed: false,
+-        })?;
+-        Some(fb.convert(ConvOp::UConvert, low, u32_)?)
++        let three = k32(fb, 3)?;
++        let low = psb::low_word(fb, at)?;
++        Some(fb.binary(BinOp::BitwiseAnd, low, three)?)
+     } else {
+         None
+     };
+@@ -1304,10 +1328,31 @@ pub(super) fn atomic_address(
+     })
+ }
+ 
+-/// The `u64` `a` truncated to `i<bits>`, held as its value family holds it: an `i1` as a `bool`
+-/// (its low bit), a wider integer zero-extended in its container (a `u32` up to 32 bits, else a
+-/// `u64`).
++/// The 64-bit address `a` (`u64` or `uvec2`) truncated to `i<bits>`, held as its value family
++/// holds it: an `i1` as a `bool` (its low bit), a wider integer zero-extended in its container (a
++/// `u32` up to 32 bits, else a `u64` or `Held::Wide`).
+ fn truncated(fb: &mut FunctionBuilder<'_>, a: SValue, bits: u8) -> BResult<SValue> {
++    if psb::is_words(fb, a)? {
++        if bits > 32 {
++            let f = wide::wide_form(bits, 1);
++            let p = wide::mask_top(fb, f, wide::split(fb, a)?)?;
++            return wide::join(fb, f, p);
++        }
++        let w = psb::low_word(fb, a)?;
++        return match bits {
++            1 => {
++                let one = k32(fb, 1)?;
++                let low = fb.binary(BinOp::BitwiseAnd, w, one)?;
++                let zero = k32(fb, 0)?;
++                fb.binary(BinOp::INotEqual, low, zero)
++            }
++            32 => Ok(w),
++            _ => {
++                let m = k32(fb, (1u32 << bits) - 1)?;
++                fb.binary(BinOp::BitwiseAnd, w, m)
++            }
++        };
++    }
+     match bits {
+         1 => {
+             let one = k64(fb, 1)?;
+@@ -1340,7 +1385,7 @@ fn wide_side(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, side: Side) -> B
+     match side {
+         Side::Ptr(p) => cx.operand(fb, p),
+         Side::Null => {
+-            let zero = k64(fb, 0)?;
++            let zero = psb::k_addr(fb, !cx.plan.families.access.int64, 0)?;
+             wide_of(cx, fb, [zero; 4])
+         }
+     }
+@@ -1349,7 +1394,7 @@ fn wide_side(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, side: Side) -> B
+ /// The Metal address of wide pointer `side` ([`guest_address`]; 0 for the null constant).
+ fn metal_address(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, side: Side) -> BResult<SValue> {
+     let p = match side {
+-        Side::Null => return k64(fb, 0),
++        Side::Null => return psb::k_addr(fb, !cx.plan.families.access.int64, 0),
+         Side::Ptr(p) => cx.operand(fb, p)?,
+     };
+     guest_address(cx, fb, p)
+@@ -1384,9 +1429,10 @@ pub(super) fn static_guest_address(
+     targets: &[Target],
+     fat: SValue,
+ ) -> BResult<SValue> {
++    let words = !cx.plan.families.access.int64;
+     let root = fb.composite_extract(fat, &[0])?;
+     let m = fb.composite_extract(fat, &[1])?;
+-    let mut acc = k64(fb, 0)?;
++    let mut acc = psb::k_addr(fb, words, 0)?;
+     for t in targets {
+         let Some(choice) = cx.plan.slots.get(t.slot).copied().flatten() else {
+             return Err(cx.fail("a guest address names an unplanned slot"));
+@@ -1396,8 +1442,8 @@ pub(super) fn static_guest_address(
+             crate::pipeline::interface::Window::Whole => 0,
+         };
+         let base = super::pointer::slot_address(cx, fb, choice.slot)?;
+-        let disp = super::psb::displacement(fb, m, start)?;
+-        let guest = fb.binary(BinOp::IAdd, base, disp)?;
++        let disp = psb::displacement_in(fb, m, start, words)?;
++        let guest = psb::add_addr(fb, base, disp)?;
+         let r = k32(fb, t.root)?;
+         let here = fb.binary(BinOp::IEqual, root, r)?;
+         acc = fb.select(here, guest, acc)?;
+@@ -1406,20 +1452,12 @@ pub(super) fn static_guest_address(
+ }
+ 
+ /// Plan the Metal addresses of the static-root candidates `targets` ([`static_guest_address`]):
+-/// their `SlotGuestBase` push fields, summed with displacements in `u64` arithmetic that needs
+-/// `shaderInt64` (named in the refusal of `feature` otherwise).
++/// their `SlotGuestBase` push fields.
+ pub(super) fn plan_static_guest(
+     cx: &mut SelectCx<'_>,
+     targets: &[Target],
+-    feature: Feature,
++    _feature: Feature,
+ ) -> Result<(), Error> {
+-    if !cx.profile.fields().leaf.int64 {
+-        return Err(Unsupported::needs(
+-            feature,
+-            Capability::Feature(crate::device::requirements::VkFeature::ShaderInt64),
+-        )
+-        .into());
+-    }
+     for t in targets {
+         let slot = cx
+             .memory
+@@ -1475,20 +1513,20 @@ pub fn emit(
+ ) -> BResult<()> {
+     let r = match s {
+         DynStrategy::Gep { base, konst, terms } => {
++            let words = !cx.plan.families.access.int64;
+             let p = cx.operand(fb, *base)?;
+             let [root, mut off, host, size] = fields(cx, fb, p)?;
+             if *konst != 0 {
+-                let c = k64(fb, *konst)?;
+-                off = fb.binary(BinOp::IAdd, off, c)?;
++                let c = psb::k_addr(fb, words, *konst)?;
++                off = psb::add_addr(fb, off, c)?;
+             }
+             for (v, stride, form) in terms {
+                 let x = cx.operand(fb, *v)?;
+-                let mut x = index_u64(fb, x, *form)?;
++                let mut x = index_u64(fb, x, *form, words)?;
+                 if *stride != 1 {
+-                    let s = k64(fb, *stride)?;
+-                    x = fb.binary(BinOp::IMul, x, s)?;
++                    x = psb::mul_const(fb, x, *stride)?;
+                 }
+-                off = fb.binary(BinOp::IAdd, off, x)?;
++                off = psb::add_addr(fb, off, x)?;
+             }
+             wide_of(cx, fb, [root, off, host, size])?
+         }
+@@ -1559,19 +1597,23 @@ pub fn emit(
+         DynStrategy::Compare { pred, a, b } => {
+             let a = metal_address(cx, fb, *a)?;
+             let b = metal_address(cx, fb, *b)?;
+-            let op = match pred {
+-                IntPredicate::Eq => BinOp::IEqual,
+-                IntPredicate::Ne => BinOp::INotEqual,
+-                IntPredicate::Ugt => BinOp::UGreaterThan,
+-                IntPredicate::Uge => BinOp::UGreaterThanEqual,
+-                IntPredicate::Ult => BinOp::ULessThan,
+-                IntPredicate::Ule => BinOp::ULessThanEqual,
+-                IntPredicate::Sgt => BinOp::SGreaterThan,
+-                IntPredicate::Sge => BinOp::SGreaterThanEqual,
+-                IntPredicate::Slt => BinOp::SLessThan,
+-                IntPredicate::Sle => BinOp::SLessThanEqual,
+-            };
+-            fb.binary(op, a, b)?
++            if psb::is_words(fb, a)? {
++                wide::int_compare(fb, *pred, wide::wide_form(64, 1), a, b)?
++            } else {
++                let op = match pred {
++                    IntPredicate::Eq => BinOp::IEqual,
++                    IntPredicate::Ne => BinOp::INotEqual,
++                    IntPredicate::Ugt => BinOp::UGreaterThan,
++                    IntPredicate::Uge => BinOp::UGreaterThanEqual,
++                    IntPredicate::Ult => BinOp::ULessThan,
++                    IntPredicate::Ule => BinOp::ULessThanEqual,
++                    IntPredicate::Sgt => BinOp::SGreaterThan,
++                    IntPredicate::Sge => BinOp::SGreaterThanEqual,
++                    IntPredicate::Slt => BinOp::SLessThan,
++                    IntPredicate::Sle => BinOp::SLessThanEqual,
++                };
++                fb.binary(op, a, b)?
++            }
+         }
+     };
+     cx.define(vid, r);
+diff --git a/crates/metal2vulkan/src/lower/access/function_table.rs b/crates/metal2vulkan/src/lower/access/function_table.rs
+index e1278d4..4cc927c 100644
+--- a/crates/metal2vulkan/src/lower/access/function_table.rs
++++ b/crates/metal2vulkan/src/lower/access/function_table.rs
+@@ -292,7 +292,7 @@ pub fn emit(
+     let zero = k32(fb, 0)?;
+     let w = match tables.words {
+         DeclaredWords::Addressed(directory) => {
+-            let Some(w) = addressed_word(fb, directory, element, word)? else {
++            let Some(w) = addressed_word(fb, directory, element, word, cx.plan.families.access.int64)? else {
+                 return Err(cx.fail("an addressed table read without its merged word"));
+             };
+             w
+@@ -318,9 +318,17 @@ fn entry_address(
+     fb: &mut FunctionBuilder<'_>,
+     directory: handles::Table,
+     entry: crate::spirv::ids::Value,
++    int64: bool,
+ ) -> BResult<crate::spirv::ids::Value> {
+     let lo = handles::entry_field(fb, directory, entry, EntryField::Element)?;
+     let hi = handles::entry_field(fb, directory, entry, EntryField::Flags)?;
++    if !int64 {
++        return crate::lower::arith::wide::join(
++            fb,
++            crate::lower::arith::wide::wide_form(64, 1),
++            crate::lower::arith::wide::Pair { lo, hi },
++        );
++    }
+     let u64_ty = fb.module().ty(SType::Int {
+         width: 64,
+         signed: false,
+@@ -334,26 +342,20 @@ fn entry_address(
+ 
+ /// Word `word` of the table whose words lie at the address directory entry `entry` holds: 0 for the
+ /// null entry (address 0) and for a word past the table's, whose count is its size word's (word 1)
+-/// plus the two header words. The loads never take the null address: the null entry's reads take
+-/// the directory's last entry's address, a listed table's, and their words are dropped. A branch
+-/// around them did not keep a driver from reading the null address: lavapipe faulted at address 0
+-/// on the null and unknown ids with the loads behind `address != 0`. The
+-/// binder refuses an addressed directory that lists no table (`bind::heap`), and the branch skips
+-/// the loads where the last entry's address is null too. `None` only where the branch merged no
+-/// value.
++/// plus the two header words.
+ fn addressed_word(
+     fb: &mut FunctionBuilder<'_>,
+     directory: handles::Table,
+     entry: crate::spirv::ids::Value,
+     word: crate::spirv::ids::Value,
++    int64: bool,
+ ) -> BResult<Option<crate::spirv::ids::Value>> {
+-    let address = entry_address(fb, directory, entry)?;
++    let address = entry_address(fb, directory, entry, int64)?;
+     let last = handles::last_entry(fb, directory)?;
+-    let parked = entry_address(fb, directory, last)?;
+-    let null = k64(fb, 0)?;
+-    let live = fb.binary(BinOp::INotEqual, address, null)?;
++    let parked = entry_address(fb, directory, last, int64)?;
++    let live = super::psb::is_nonzero(fb, address)?;
+     let at_address = fb.select(live, address, parked)?;
+-    let readable = fb.binary(BinOp::INotEqual, at_address, null)?;
++    let readable = super::psb::is_nonzero(fb, at_address)?;
+     let read: ArmFn<'_, ()> = Box::new(move |fb, _| {
+         let mut words = PsbMem::at(at_address);
+         let one = k32(fb, 1)?;
+diff --git a/crates/metal2vulkan/src/lower/access/icb.rs b/crates/metal2vulkan/src/lower/access/icb.rs
+index ce66ac2..e5b8e7a 100644
+--- a/crates/metal2vulkan/src/lower/access/icb.rs
++++ b/crates/metal2vulkan/src/lower/access/icb.rs
+@@ -40,7 +40,6 @@ use crate::lower::emit::EmitCx;
+ use crate::lower::select::SelectCx;
+ use crate::memory::leaf::k32;
+ use crate::memory::provenance::Repr;
+-use crate::memory::roots::k64;
+ use crate::pipeline::IndirectDrawLayout as Records;
+ use crate::spirv::builder::constructs::{ArmEnd, ArmFn};
+ use crate::spirv::builder::FunctionBuilder;
+@@ -264,19 +263,13 @@ pub fn select(cx: &mut SelectCx<'_>, inst: &Inst, m: &mut Meter) -> Result<Optio
+ 
+ // ---- Emission ----
+ 
+-/// `x` (a `u32`) as a `u64`.
+-fn wide(fb: &mut FunctionBuilder<'_>, x: SValue) -> BResult<SValue> {
+-    let u64_ = fb.module().ty(SType::Int {
+-        width: 64,
+-        signed: false,
+-    })?;
+-    fb.convert(ConvOp::UConvert, x, u64_)
+-}
++/// Emit command `c`'s writes, where its index is below the capacity (and its slot below its
++/// stage's count).
++use super::psb;
+ 
+-/// The `u32` of the header at `records` (a `u64`) plus `at`.
++/// The `u32` of the header at `records` plus `at`.
+ fn header(fb: &mut FunctionBuilder<'_>, records: SValue, at: u32) -> BResult<SValue> {
+-    let at = k64(fb, u64::from(at))?;
+-    let p = fb.binary(BinOp::IAdd, records, at)?;
++    let p = psb::add_const(fb, records, u64::from(at))?;
+     let u32_ = fb.module().ty(SType::Int {
+         width: 32,
+         signed: false,
+@@ -291,10 +284,10 @@ fn header(fb: &mut FunctionBuilder<'_>, records: SValue, at: u32) -> BResult<SVa
+     )
+ }
+ 
+-/// The Metal address of `a`, a `u64`.
++/// The Metal address of `a` (`uvec2` without `shaderInt64`, else `u64`).
+ fn emit_address(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, a: &Address) -> BResult<SValue> {
+     match a {
+-        Address::Null => k64(fb, 0),
++        Address::Null => psb::k_addr(fb, !cx.plan.families.access.int64, 0),
+         Address::Wide(p) => {
+             let p = cx.operand(fb, *p)?;
+             dynamic::guest_address(cx, fb, p)
+@@ -309,6 +302,7 @@ fn emit_address(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, a: &Address)
+ /// Emit command `c`'s writes, where its index is below the capacity (and its slot below its
+ /// stage's count).
+ pub fn emit(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, c: &Command) -> BResult<()> {
++    let words = !cx.plan.families.access.int64;
+     let records = cx.operand(fb, c.records)?;
+     let capacity = header(fb, records, Records::CAPACITY_AT)?;
+     let vertex_slots = header(fb, records, Records::VERTEX_SLOTS_AT)?;
+@@ -317,18 +311,26 @@ pub fn emit(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, c: &Command) -> B
+     let index = cx.operand(fb, c.index)?;
+     let mut valid = fb.binary(BinOp::ULessThan, index, capacity)?;
+     // The command's first byte: the records past the header, `index` strides on.
+-    let i = wide(fb, index)?;
+-    let s = wide(fb, stride)?;
+-    let scaled = fb.binary(BinOp::IMul, i, s)?;
+-    let first = k64(fb, u64::from(Records::HEADER_BYTES))?;
+-    let past = fb.binary(BinOp::IAdd, records, first)?;
+-    let command = fb.binary(BinOp::IAdd, past, scaled)?;
++    let past = psb::add_const(fb, records, u64::from(Records::HEADER_BYTES))?;
++    let command = if words {
++        let prod = fb.binary(BinOp::UMulExtended, index, stride)?;
++        let lo = fb.composite_extract(prod, &[0])?;
++        let hi = fb.composite_extract(prod, &[1])?;
++        psb::add_pair(fb, past, lo, hi)?
++    } else {
++        let u64_ = fb.module().ty(SType::Int {
++            width: 64,
++            signed: false,
++        })?;
++        let i = fb.convert(ConvOp::UConvert, index, u64_)?;
++        let s = fb.convert(ConvOp::UConvert, stride, u64_)?;
++        let scaled = fb.binary(BinOp::IMul, i, s)?;
++        fb.binary(BinOp::IAdd, past, scaled)?
++    };
+     let eight = k32(fb, Records::SLOT_BYTES)?;
+     let slots = fb.binary(BinOp::IAdd, vertex_slots, fragment_slots)?;
+-    let index_at = fb.binary(BinOp::IMul, slots, eight)?;
+-    let index_at = wide(fb, index_at)?;
+-    let token = fb.binary(BinOp::IAdd, command, index_at)?;
+-    // Each store: its address (a `u64`), its value, and its bytes (4 or 8).
++    let token = psb::mul_u32_add(fb, command, slots, Records::SLOT_BYTES)?;
++    // Each store: its address, its value, and its bytes (4 or 8).
+     let mut stores: Vec<(SValue, SValue, u8)> = Vec::new();
+     match &c.write {
+         Write::Buffer {
+@@ -347,12 +349,10 @@ pub fn emit(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, c: &Command) -> B
+                 None => slot,
+                 Some(v) => fb.binary(BinOp::IAdd, v, slot)?,
+             };
+-            let at = fb.binary(BinOp::IMul, at, eight)?;
+-            let at = wide(fb, at)?;
+-            let to = fb.binary(BinOp::IAdd, command, at)?;
++            let _ = eight;
++            let to = psb::mul_u32_add(fb, command, at, Records::SLOT_BYTES)?;
+             let address = emit_address(cx, fb, address)?;
+-            let bias = k64(fb, SLOT_ADDRESS_BIAS)?;
+-            let word = fb.binary(BinOp::ISub, address, bias)?;
++            let word = psb::sub_const(fb, address, SLOT_ADDRESS_BIAS)?;
+             stores.push((to, word, 8));
+         }
+         Write::Draw {
+@@ -381,23 +381,25 @@ pub fn emit(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, c: &Command) -> B
+                 cx.operand(fb, *base_vertex)?,
+                 cx.operand(fb, *base_instance)?,
+             ];
+-            let words = [(8, bytes), (12, ty)]
++            let words_list = [(8, bytes), (12, ty)]
+                 .into_iter()
+                 .chain((draw.into_iter().enumerate()).map(|(word, x)| (20 + 4 * word as u32, x)));
+-            for (at, x) in words {
+-                let at = k64(fb, u64::from(at))?;
+-                let to = fb.binary(BinOp::IAdd, token, at)?;
++            for (at, x) in words_list {
++                let to = psb::add_const(fb, token, u64::from(at))?;
+                 stores.push((to, x, 4));
+             }
+         }
+         Write::Reset => {
+-            let at = k64(fb, u64::from(Records::RESET_INDEX_AT))?;
+-            let at = fb.binary(BinOp::IAdd, records, at)?;
+-            let u64_ = fb.module().ty(SType::Int {
+-                width: 64,
+-                signed: false,
+-            })?;
+-            let place = fb.device_place_read_only(at, u64_)?;
++            let at = psb::add_const(fb, records, u64::from(Records::RESET_INDEX_AT))?;
++            let ty64 = if words {
++                psb::words_ty(fb.module())?
++            } else {
++                fb.module().ty(SType::Int {
++                    width: 64,
++                    signed: false,
++                })?
++            };
++            let place = fb.device_place_read_only(at, ty64)?;
+             let reset = fb.load(
+                 place,
+                 MemAccess {
+@@ -408,22 +410,24 @@ pub fn emit(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, c: &Command) -> B
+             stores.push((token, reset, 8));
+             let ty = k32(fb, Records::INDEX_UINT32)?;
+             let zero = k32(fb, 0)?;
+-            let words = [(8, zero), (12, ty)]
++            let words_list = [(8, zero), (12, ty)]
+                 .into_iter()
+                 .chain((0..5u32).map(|word| (20 + 4 * word, zero)));
+-            for (at, x) in words {
+-                let at = k64(fb, u64::from(at))?;
+-                let to = fb.binary(BinOp::IAdd, token, at)?;
++            for (at, x) in words_list {
++                let to = psb::add_const(fb, token, u64::from(at))?;
+                 stores.push((to, x, 4));
+             }
+         }
+     }
+     let write: ArmFn<'_, ()> = Box::new(move |fb, _| {
+         for (to, x, bytes) in stores {
+-            let ty = fb.module().ty(SType::Int {
+-                width: 8 * bytes,
+-                signed: false,
+-            })?;
++            let ty = match (bytes, psb::is_words(fb, x)?) {
++                (8, true) => psb::words_ty(fb.module())?,
++                _ => fb.module().ty(SType::Int {
++                    width: 8 * bytes,
++                    signed: false,
++                })?,
++            };
+             let place = fb.device_place(to, ty)?;
+             fb.store(
+                 place,
+diff --git a/crates/metal2vulkan/src/lower/access/mod.rs b/crates/metal2vulkan/src/lower/access/mod.rs
+index 47fac18..7c50ab7 100644
+--- a/crates/metal2vulkan/src/lower/access/mod.rs
++++ b/crates/metal2vulkan/src/lower/access/mod.rs
+@@ -652,17 +652,17 @@ pub fn spirv_type(mb: &mut ModuleBuilder, ty: &DemoteTy) -> BResult<Option<TypeI
+             width: 64,
+             signed: false,
+         })?)),
+-        DemoteTy::ArenaOffset | DemoteTy::HandleIndex => Ok(Some(mb.ty(SType::Int {
+-            width: 32,
+-            signed: false,
+-        })?)),
+-        DemoteTy::FatPtr { wide: false } => {
++        DemoteTy::AddressWords | DemoteTy::FatPtr { wide: false } => {
+             let u = mb.ty(SType::Int {
+                 width: 32,
+                 signed: false,
+             })?;
+             Ok(Some(mb.ty(SType::Vector { elem: u, len: 2 })?))
+         }
++        DemoteTy::ArenaOffset | DemoteTy::HandleIndex => Ok(Some(mb.ty(SType::Int {
++            width: 32,
++            signed: false,
++        })?)),
+         _ => Ok(None),
+     }
+ }
+@@ -693,6 +693,8 @@ pub struct AccessPlan {
+     /// The function compiles under the identity domains: a device-address slot's address is its
+     /// own field ([`address_field`]).
+     pub identity: bool,
++    /// Whether the target profile supports 64-bit integer operations (`shaderInt64`).
++    pub int64: bool,
+     /// Under the identity domains with containment on ([`identity_contained`]), the buffer slots
+     /// an access may reach at a byte offset that is not a translation-time constant
+     /// ([`note_variable`]): each reads its `PushField::SlotBounds`, and each of those accesses
+@@ -1491,6 +1493,7 @@ fn place_slots(cx: &mut SelectCx<'_>, m: &mut Meter) -> Result<Vec<Option<SlotCh
+     cx.families.access.psb_contained = !identity(p);
+     cx.families.access.psb_units = psb::narrow_units(p);
+     cx.families.access.identity = identity(p);
++    cx.families.access.int64 = p.fields().leaf.int64;
+     Ok(slots)
+ }
+ 
+@@ -1784,7 +1787,13 @@ pub fn table_field(
+                     for line in table::lines(offset, field) {
+                         lines.push((line, cx.block_line(fb, block, line)?));
+                     }
+-                    Some(table::field_of_lines(fb, &lines, offset, field)?)
++                    Some(table::field_of_lines(
++                        fb,
++                        &lines,
++                        offset,
++                        field,
++                        cx.plan.families.access.int64,
++                    )?)
+                 }
+                 None => None,
+             }
+diff --git a/crates/metal2vulkan/src/lower/access/pointer.rs b/crates/metal2vulkan/src/lower/access/pointer.rs
+index 64253a1..e43c1ef 100644
+--- a/crates/metal2vulkan/src/lower/access/pointer.rs
++++ b/crates/metal2vulkan/src/lower/access/pointer.rs
+@@ -425,8 +425,10 @@ fn compare(
+             let words = !cx.profile.fields().leaf.int64;
+             let x = address(cx, a, &ka, m)?;
+             let y = address(cx, b, &kb, m)?;
+-            if words && (matches!(x, Addr::Wide(_)) || matches!(y, Addr::Wide(_))) {
+-                // A wide pointer implies Profile A, which implies `shaderInt64`.
++            if words && !super::identity(cx.profile)
++                && (matches!(x, Addr::Wide(_)) || matches!(y, Addr::Wide(_)))
++            {
++                // A non-identity wide pointer implies resident tables, which require `shaderInt64`.
+                 return Err(cx.invariant("a wide pointer on a profile without shaderInt64"));
+             }
+             PointerValue::CompareAddresses {
+@@ -568,9 +570,9 @@ pub fn null_value(fb: &mut FunctionBuilder<'_>, ty: &DemoteTy) -> BResult<Option
+     if *ty == DemoteTy::Address {
+         return super::psb::k64(fb, 0).map(Some);
+     }
+-    // A narrow fat pointer `(root, offset)`; a wide one `(root, at, host, size)`.
++    // A narrow fat pointer `(root, offset)`, a demoted address `(lo, hi)`, or wide `(root, at, host, size)`.
+     let (width, len) = match ty {
+-        DemoteTy::FatPtr { wide: false } => (32, 2),
++        DemoteTy::FatPtr { wide: false } | DemoteTy::AddressWords => (32, 2),
+         DemoteTy::FatPtr { wide: true } => (64, 4),
+         _ => return Ok(None),
+     };
+@@ -636,7 +638,9 @@ fn undef_source(cx: &EmitCx<'_>, v: ValueId) -> bool {
+ 
+ fn undef_value(fb: &mut FunctionBuilder<'_>, ty: &DemoteTy) -> BResult<Option<SValue>> {
+     match ty {
+-        DemoteTy::FatPtr { .. } => null_value(fb, ty),
++        DemoteTy::FatPtr { .. } | DemoteTy::Address | DemoteTy::AddressWords => {
++            null_value(fb, ty)
++        }
+         DemoteTy::ArenaOffset => k32(fb, 0).map(Some),
+         DemoteTy::HandleIndex => k32(fb, crate::memory::handles::NULL_HANDLE).map(Some),
+         _ => Ok(None),
+@@ -805,10 +809,13 @@ fn biased(cx: &EmitCx<'_>) -> bool {
+     cx.plan.families.access.identity && !cx.plan.families.access.replay
+ }
+ 
+-/// Buffer slot `slot`'s `SlotGuestBase` word (a `uvec2`, low word first) as a `u64` (needs
+-/// `shaderInt64`).
++/// Buffer slot `slot`'s `SlotGuestBase` word (a `uvec2`, low word first) as a `u64` when
++/// `int64` is enabled, or kept as `uvec2` when `!int64`.
+ fn slot_word(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, slot: SlotRef) -> BResult<SValue> {
+     let v = cx.push_field(fb, PushField::SlotGuestBase(slot))?;
++    if !cx.plan.families.access.int64 {
++        return Ok(v);
++    }
+     let u64_ = fb.module().ty(SType::Int {
+         width: 64,
+         signed: false,
+@@ -817,7 +824,7 @@ fn slot_word(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, slot: SlotRef) -
+ }
+ 
+ /// Buffer slot `slot`'s Metal address, the bound buffer's `gpuAddress` plus the bind offset, as a
+-/// `u64` (needs `shaderInt64`): its `SlotGuestBase` word, plus
++/// `u64` (or `uvec2` without `shaderInt64`): its `SlotGuestBase` word, plus
+ /// [`SLOT_ADDRESS_BIAS`](super::SLOT_ADDRESS_BIAS) where the word is biased ([`biased`]). What a
+ /// pointer compare, a converted or stored pointer, and an access from the word below it read.
+ pub(super) fn slot_address(
+@@ -829,13 +836,13 @@ pub(super) fn slot_address(
+     if !biased(cx) {
+         return Ok(word);
+     }
+-    let bias = k64(fb, super::SLOT_ADDRESS_BIAS)?;
+-    fb.binary(BinOp::IAdd, word, bias)
++    psb::add_const(fb, word, super::SLOT_ADDRESS_BIAS)
+ }
+ 
+ /// Buffer slot `slot`'s Metal address less [`SLOT_ADDRESS_BIAS`](super::SLOT_ADDRESS_BIAS), a
+-/// `u64`: its `SlotGuestBase` word where the word is biased ([`biased`]), the base an access
+-/// reached from the slot's own address adds its biased offset to (`psb::prepare_direct`).
++/// `u64` (or `uvec2` without `shaderInt64`): its `SlotGuestBase` word where the word is biased
++/// ([`biased`]), the base an access reached from the slot's own address adds its biased offset to
++/// (`psb::prepare_direct`).
+ pub(super) fn biased_slot_address(
+     cx: &mut EmitCx<'_>,
+     fb: &mut FunctionBuilder<'_>,
+@@ -845,8 +852,7 @@ pub(super) fn biased_slot_address(
+     if biased(cx) {
+         return Ok(word);
+     }
+-    let bias = k64(fb, super::SLOT_ADDRESS_BIAS)?;
+-    fb.binary(BinOp::ISub, word, bias)
++    psb::sub_const(fb, word, super::SLOT_ADDRESS_BIAS)
+ }
+ 
+ /// The start of the 2³² bytes a pointer into plan slot `slot` whose offset range the analysis
+@@ -881,11 +887,13 @@ fn emit_address(
+     match a {
+         Addr::Null => zero(fb, words),
+         Addr::Wide(p) => {
+-            if words {
+-                return Err(cx.fail("a wide pointer's address in two words"));
+-            }
+             let p = cx.operand(fb, *p)?;
+-            Ok(Address::U64(dynamic::guest_address(cx, fb, p)?))
++            let addr = dynamic::guest_address(cx, fb, p)?;
++            Ok(if words {
++                Address::Words(wide::split(fb, addr)?)
++            } else {
++                Address::U64(addr)
++            })
+         }
+         Addr::Static(s) => {
+             let fat = cx.operand(fb, s.ptr)?;
+diff --git a/crates/metal2vulkan/src/lower/access/psb.rs b/crates/metal2vulkan/src/lower/access/psb.rs
+index 41927ed..65998dc 100644
+--- a/crates/metal2vulkan/src/lower/access/psb.rs
++++ b/crates/metal2vulkan/src/lower/access/psb.rs
+@@ -44,6 +44,7 @@
+ 
+ use super::SLOT_ADDRESS_BIAS;
+ use crate::device::DeviceProfile;
++use crate::lower::arith::wide::{self, Pair};
+ use crate::memory::leaf::{k32, u32_op, Units, WordMem, WordOps};
+ use crate::spirv::builder::FunctionBuilder;
+ use crate::spirv::error::BResult;
+@@ -79,6 +80,217 @@ pub fn k64(fb: &mut FunctionBuilder<'_>, v: u64) -> BResult<Value> {
+     fb.module().const_value(c)
+ }
+ 
++/// Whether `v` is a two-word (`uvec2`) address rather than a `u64` scalar.
++pub(crate) fn is_words(fb: &FunctionBuilder<'_>, v: Value) -> BResult<bool> {
++    Ok(matches!(
++        fb.module().types().get(fb.value_ty(v)?)?,
++        Type::Vector { .. }
++    ))
++}
++
++/// A `uvec2` device-address type (`(lo, hi)` without `shaderInt64`).
++pub(crate) fn words_ty(mb: &mut crate::spirv::builder::ModuleBuilder) -> BResult<TypeId> {
++    let u32_ = mb.ty(Type::Int {
++        width: 32,
++        signed: false,
++    })?;
++    mb.ty(Type::Vector { elem: u32_, len: 2 })
++}
++
++/// A 64-bit constant `v` as `uvec2(lo, hi)`.
++pub(crate) fn words_const(fb: &mut FunctionBuilder<'_>, v: u64) -> BResult<Value> {
++    wide::splat(fb, wide::wide_form(64, 1), v)
++}
++
++/// Constant `v` as `uvec2` when `words` holds, else `u64`.
++pub(crate) fn k_addr(fb: &mut FunctionBuilder<'_>, words: bool, v: u64) -> BResult<Value> {
++    if words {
++        words_const(fb, v)
++    } else {
++        k64(fb, v)
++    }
++}
++
++/// Add `(lo, hi)` (`u32` words) to `uvec2` address `base`.
++pub(crate) fn add_pair(
++    fb: &mut FunctionBuilder<'_>,
++    base: Value,
++    lo: Value,
++    hi: Value,
++) -> BResult<Value> {
++    if fb.const_scalar(lo)? == Some(0) && fb.const_scalar(hi)? == Some(0) {
++        return Ok(base);
++    }
++    let b = wide::split(fb, base)?;
++    let sum = wide::add(fb, b, Pair { lo, hi })?;
++    wide::join(fb, wide::wide_form(64, 1), sum)
++}
++
++/// `base + zext(off)` where `base` is a `u64` or `uvec2` device address and `off` is `u32`.
++pub(crate) fn add_u32(fb: &mut FunctionBuilder<'_>, base: Value, off: Value) -> BResult<Value> {
++    if is_words(fb, base)? {
++        let z = k32(fb, 0)?;
++        return add_pair(fb, base, off, z);
++    }
++    let u64_ = u64_ty(fb)?;
++    let d = fb.convert(ConvOp::UConvert, off, u64_)?;
++    fb.binary(BinOp::IAdd, base, d)
++}
++
++/// `base + sext(off)` where `base` is a `u64` or `uvec2` device address and `off` is a `u32`
++/// two's-complement displacement.
++pub(crate) fn add_i32(fb: &mut FunctionBuilder<'_>, base: Value, off: Value) -> BResult<Value> {
++    if is_words(fb, base)? {
++        let k31 = k32(fb, 31)?;
++        let hi = fb.binary(BinOp::ShiftRightArithmetic, off, k31)?;
++        return add_pair(fb, base, off, hi);
++    }
++    let u64_ = u64_ty(fb)?;
++    let d = fb.convert(ConvOp::SConvert, off, u64_)?;
++    fb.binary(BinOp::IAdd, base, d)
++}
++
++/// `base + off` where `base` is a `u64` or `uvec2` device address.
++pub(crate) fn add_const(fb: &mut FunctionBuilder<'_>, base: Value, off: u64) -> BResult<Value> {
++    if off == 0 {
++        return Ok(base);
++    }
++    if is_words(fb, base)? {
++        let lo = k32(fb, off as u32)?;
++        let hi = k32(fb, (off >> 32) as u32)?;
++        return add_pair(fb, base, lo, hi);
++    }
++    let d = k64(fb, off)?;
++    fb.binary(BinOp::IAdd, base, d)
++}
++
++/// `a + b` where both share either `u64` or `uvec2`, omitting an identity `+ 0`.
++pub(crate) fn add_addr(fb: &mut FunctionBuilder<'_>, a: Value, b: Value) -> BResult<Value> {
++    if is_words(fb, a)? {
++        let (pa, pb) = (wide::split(fb, a)?, wide::split(fb, b)?);
++        if fb.const_scalar(pa.lo)? == Some(0) && fb.const_scalar(pa.hi)? == Some(0) {
++            return Ok(b);
++        }
++        if fb.const_scalar(pb.lo)? == Some(0) && fb.const_scalar(pb.hi)? == Some(0) {
++            return Ok(a);
++        }
++        return wide::join(fb, wide::wide_form(64, 1), wide::add(fb, pa, pb)?);
++    }
++    if fb.const_scalar(a)? == Some(0) {
++        return Ok(b);
++    }
++    if fb.const_scalar(b)? == Some(0) {
++        return Ok(a);
++    }
++    fb.binary(BinOp::IAdd, a, b)
++}
++
++/// `base - off` where `base` is a `u64` or `uvec2` device address.
++pub(crate) fn sub_const(fb: &mut FunctionBuilder<'_>, base: Value, off: u64) -> BResult<Value> {
++    if off == 0 {
++        return Ok(base);
++    }
++    if is_words(fb, base)? {
++        let d = Pair {
++            lo: k32(fb, off as u32)?,
++            hi: k32(fb, (off >> 32) as u32)?,
++        };
++        let diff = wide::sub(fb, wide::split(fb, base)?, d)?;
++        return wide::join(fb, wide::wide_form(64, 1), diff);
++    }
++    let d = k64(fb, off)?;
++    fb.binary(BinOp::ISub, base, d)
++}
++
++/// `base + count * stride` where `base` is `u64` or `uvec2` and `count` is `u32`.
++pub(crate) fn mul_u32_add(
++    fb: &mut FunctionBuilder<'_>,
++    base: Value,
++    count: Value,
++    stride: u32,
++) -> BResult<Value> {
++    if is_words(fb, base)? {
++        let s = k32(fb, stride)?;
++        let prod = fb.binary(BinOp::UMulExtended, count, s)?;
++        let lo = fb.composite_extract(prod, &[0])?;
++        let hi = fb.composite_extract(prod, &[1])?;
++        return add_pair(fb, base, lo, hi);
++    }
++    let u64_ = u64_ty(fb)?;
++    let c = fb.convert(ConvOp::UConvert, count, u64_)?;
++    let s = k64(fb, u64::from(stride))?;
++    let d = fb.binary(BinOp::IMul, c, s)?;
++    fb.binary(BinOp::IAdd, base, d)
++}
++
++/// `x & !(align - 1)` for power-of-two `align <= 32`, on `u64` or `uvec2`.
++pub(crate) fn align_mask(fb: &mut FunctionBuilder<'_>, x: Value, align: u32) -> BResult<Value> {
++    if is_words(fb, x)? {
++        let p = wide::split(fb, x)?;
++        let mask = k32(fb, !(align - 1))?;
++        let lo = fb.binary(BinOp::BitwiseAnd, p.lo, mask)?;
++        return wide::join(fb, wide::wide_form(64, 1), Pair { lo, hi: p.hi });
++    }
++    let mask = k64(fb, !u64::from(align - 1))?;
++    fb.binary(BinOp::BitwiseAnd, x, mask)
++}
++
++/// Low 32 bits (`u32`) of `u64` or `uvec2` value `x`.
++pub(crate) fn low_word(fb: &mut FunctionBuilder<'_>, x: Value) -> BResult<Value> {
++    if is_words(fb, x)? {
++        return fb.composite_extract(x, &[0]);
++    }
++    let u32_ = fb.module().ty(Type::Int {
++        width: 32,
++        signed: false,
++    })?;
++    fb.convert(ConvOp::UConvert, x, u32_)
++}
++
++/// `x * s` for a 64-bit constant `s` on `u64` or `uvec2`.
++pub(crate) fn mul_const(fb: &mut FunctionBuilder<'_>, x: Value, s: u64) -> BResult<Value> {
++    if is_words(fb, x)? {
++        let px = wide::split(fb, x)?;
++        let ps = Pair {
++            lo: k32(fb, s as u32)?,
++            hi: k32(fb, (s >> 32) as u32)?,
++        };
++        return wide::join(fb, wide::wide_form(64, 1), wide::mul(fb, px, ps)?);
++    }
++    let k = k64(fb, s)?;
++    fb.binary(BinOp::IMul, x, k)
++}
++
++/// The 64-bit displacement `start + zext((m - start) mod 2^32)` in `uvec2` (`words`) or `u64`.
++pub(crate) fn displacement_in(
++    fb: &mut FunctionBuilder<'_>,
++    m: Value,
++    start: i64,
++    words: bool,
++) -> BResult<Value> {
++    if !words {
++        return displacement(fb, m, start);
++    }
++    let z = k32(fb, 0)?;
++    if start == 0 {
++        return wide::join(fb, wide::wide_form(64, 1), Pair { lo: m, hi: z });
++    }
++    let low = k32(fb, start as u32)?;
++    let rel = fb.binary(BinOp::ISub, m, low)?;
++    let base = words_const(fb, start as u64)?;
++    add_pair(fb, base, rel, z)
++}
++
++/// `x != 0` (`bool`) for `u64` or `uvec2` value `x`.
++pub(crate) fn is_nonzero(fb: &mut FunctionBuilder<'_>, x: Value) -> BResult<Value> {
++    if is_words(fb, x)? {
++        let p = wide::split(fb, x)?;
++        let any = fb.binary(BinOp::BitwiseOr, p.lo, p.hi)?;
++        return fb.binary(BinOp::INotEqual, any, k32(fb, 0)?);
++    }
++    fb.binary(BinOp::INotEqual, x, k64(fb, 0)?)
++}
++
+ /// The `u64` field at byte `field` of root `root`'s entry in the table at `table`.
+ fn entry_field(
+     fb: &mut FunctionBuilder<'_>,
+@@ -104,10 +316,19 @@ fn entry_field(
+     )
+ }
+ 
+-/// `x` (a `u64`) rounded down to a multiple of 4, and its remainder (0 to 3) as a `u32`: the word
+-/// below a byte and the byte's offset in it. A leaf of whole words reads only the word, and the
+-/// remainder's instructions are then removed as dead.
++/// `x` (a `u64` or `uvec2`) rounded down to a multiple of 4, and its remainder (0 to 3) as a
++/// `u32`: the word below a byte and the byte's offset in it. A leaf of whole words reads only the
++/// word, and the remainder's instructions are then removed as dead.
+ pub fn split_word(fb: &mut FunctionBuilder<'_>, x: Value) -> BResult<(Value, Value)> {
++    if is_words(fb, x)? {
++        let p = wide::split(fb, x)?;
++        let mask = k32(fb, !3)?;
++        let lo = fb.binary(BinOp::BitwiseAnd, p.lo, mask)?;
++        let three = k32(fb, 3)?;
++        let rem = fb.binary(BinOp::BitwiseAnd, p.lo, three)?;
++        let word = wide::join(fb, wide::wide_form(64, 1), Pair { lo, hi: p.hi })?;
++        return Ok((word, rem));
++    }
+     let mask = k64(fb, !3)?;
+     let word = fb.binary(BinOp::BitwiseAnd, x, mask)?;
+     let three = k64(fb, 3)?;
+@@ -221,9 +442,7 @@ enum Reach {
+ /// 4-aligned: the word below the access and the byte offset in it come from the sum. The check,
+ /// where the access takes one, is `emit::prepare`'s ([`in_buffer`]).
+ pub fn prepare_at(fb: &mut FunctionBuilder<'_>, address: Value, m: Value) -> BResult<PsbAccess> {
+-    let u64_ = u64_ty(fb)?;
+-    let disp = fb.convert(ConvOp::SConvert, m, u64_)?;
+-    let at = fb.binary(BinOp::IAdd, address, disp)?;
++    let at = add_i32(fb, address, m)?;
+     let (base, low) = split_word(fb, at)?;
+     Ok(PsbAccess {
+         mem: PsbMem {
+@@ -373,24 +592,16 @@ impl PsbMem {
+     ) -> BResult<Value> {
+         match self.reach {
+             Reach::Rounded => {
+-                let u64_ = u64_ty(fb)?;
+-                let i = fb.convert(ConvOp::UConvert, index, u64_)?;
+-                let d = match bytes {
+-                    1 => i,
+-                    _ => {
+-                        let size = k64(fb, u64::from(bytes))?;
+-                        fb.binary(BinOp::IMul, i, size)?
+-                    }
++                let addr = match bytes {
++                    1 => add_u32(fb, self.base, index)?,
++                    _ => mul_u32_add(fb, self.base, index, bytes)?,
+                 };
+-                let addr = fb.binary(BinOp::IAdd, self.base, d)?;
+                 self.place(fb, addr, ty, load)
+             }
+             Reach::Below => {
+                 let shift = k32(fb, bytes.trailing_zeros())?;
+                 let at = u32_op(fb, BinOp::ShiftLeftLogical, index, shift)?;
+-                let u64_ = u64_ty(fb)?;
+-                let d = fb.convert(ConvOp::UConvert, at, u64_)?;
+-                let addr = fb.binary(BinOp::IAdd, self.base, d)?;
++                let addr = add_u32(fb, self.base, at)?;
+                 self.place(fb, addr, ty, load)
+             }
+             Reach::Direct(_) => {
+@@ -401,9 +612,7 @@ impl PsbMem {
+                 let bias = (c << shift).wrapping_add(SLOT_ADDRESS_BIAS as u32);
+                 let bias = k32(fb, bias)?;
+                 let at = u32_op(fb, BinOp::IAdd, at, bias)?;
+-                let u64_ = u64_ty(fb)?;
+-                let d = fb.convert(ConvOp::UConvert, at, u64_)?;
+-                let addr = fb.binary(BinOp::IAdd, self.base, d)?;
++                let addr = add_u32(fb, self.base, at)?;
+                 self.place(fb, addr, ty, load)
+             }
+         }
+@@ -474,13 +683,7 @@ impl PsbMem {
+     ) -> BResult<(Value, u32)> {
+         match self.reach {
+             Reach::Rounded | Reach::Below => {
+-                let addr = match at {
+-                    0 => self.base,
+-                    at => {
+-                        let d = k64(fb, u64::from(at))?;
+-                        fb.binary(BinOp::IAdd, self.base, d)?
+-                    }
+-                };
++                let addr = add_const(fb, self.base, u64::from(at))?;
+                 Ok((self.place(fb, addr, pointee, load)?, 4))
+             }
+             Reach::Direct(held) => {
+@@ -495,9 +698,7 @@ impl PsbMem {
+                 let bias = c.wrapping_add(at).wrapping_add(SLOT_ADDRESS_BIAS as u32);
+                 let bias = k32(fb, bias)?;
+                 let biased = u32_op(fb, BinOp::IAdd, x, bias)?;
+-                let u64_ = u64_ty(fb)?;
+-                let d = fb.convert(ConvOp::UConvert, biased, u64_)?;
+-                let addr = fb.binary(BinOp::IAdd, self.base, d)?;
++                let addr = add_u32(fb, self.base, biased)?;
+                 Ok((self.place(fb, addr, pointee, load)?, align))
+             }
+         }
+diff --git a/crates/metal2vulkan/src/lower/access/table.rs b/crates/metal2vulkan/src/lower/access/table.rs
+index 69c84c4..1778228 100644
+--- a/crates/metal2vulkan/src/lower/access/table.rs
++++ b/crates/metal2vulkan/src/lower/access/table.rs
+@@ -53,14 +53,19 @@ pub fn symbol(stage: Stage) -> ResourceSlot {
+ 
+ /// The SPIR-V type of a push field of shape `sh` (the same type the push block gives it).
+ pub fn shape_type(mb: &mut ModuleBuilder, sh: FieldShape) -> BResult<TypeId> {
++    shape_type_for(mb, sh, true)
++}
++
++/// The SPIR-V type of a push field of shape `sh`, using `uvec2` for [`FieldShape::U64`] when
++/// `!int64`.
++pub fn shape_type_for(mb: &mut ModuleBuilder, sh: FieldShape, int64: bool) -> BResult<TypeId> {
+     let u32_ = mb.ty(Type::Int {
+         width: 32,
+         signed: false,
+     })?;
+     match sh {
+         FieldShape::U32 => Ok(u32_),
+-        // Only address fields are 64-bit; they are placed only where device addresses (and
+-        // `shaderInt64`) are.
++        FieldShape::U64 if !int64 => mb.ty(Type::Vector { elem: u32_, len: 2 }),
+         FieldShape::U64 => mb.ty(Type::Int {
+             width: 64,
+             signed: false,
+@@ -141,16 +146,7 @@ pub fn read_line(fb: &mut FunctionBuilder<'_>, block: Value, line: u32) -> BResu
+         signed: false,
+     })?;
+     let uvec4 = fb.module().ty(Type::Vector { elem: u32_, len: 4 })?;
+-    let u64_ = fb.module().ty(Type::Int {
+-        width: 64,
+-        signed: false,
+-    })?;
+-    let offset = fb.module().constant(Constant::Scalar {
+-        ty: u64_,
+-        bits: ConstBits(u64::from(line * LINE)),
+-    })?;
+-    let offset = fb.module().const_value(offset)?;
+-    let at = fb.binary(BinOp::IAdd, block, offset)?;
++    let at = super::psb::add_const(fb, block, u64::from(line * LINE))?;
+     let place = fb.device_place_read_only(at, uvec4)?;
+     fb.load(
+         place,
+@@ -168,6 +164,7 @@ pub fn field_of_lines(
+     lines: &[(u32, Value)],
+     offset: u32,
+     field: PushField,
++    int64: bool,
+ ) -> BResult<Value> {
+     /// The line holding byte `at`.
+     fn line_of(lines: &[(u32, Value)], at: u32) -> BResult<Value> {
+@@ -183,7 +180,7 @@ pub fn field_of_lines(
+         fb.composite_extract(v, &[(at % LINE) / 4])
+     }
+     let sh = push::shape(field);
+-    let ty = shape_type(fb.module(), sh)?;
++    let ty = shape_type_for(fb.module(), sh, int64)?;
+     match sh {
+         FieldShape::U32 => word(fb, lines, offset),
+         // 8-aligned: both words in one line.
+@@ -192,7 +189,7 @@ pub fn field_of_lines(
+             let w = (offset % LINE) / 4;
+             let pair = fb.vector_shuffle(v, v, &[w, w + 1])?;
+             match sh {
+-                FieldShape::U64 => fb.convert(ConvOp::Bitcast, pair, ty),
++                FieldShape::U64 if int64 => fb.convert(ConvOp::Bitcast, pair, ty),
+                 _ => Ok(pair),
+             }
+         }
+diff --git a/crates/metal2vulkan/src/lower/arith/aggregate.rs b/crates/metal2vulkan/src/lower/arith/aggregate.rs
+index f008f9e..d8344c5 100644
+--- a/crates/metal2vulkan/src/lower/arith/aggregate.rs
++++ b/crates/metal2vulkan/src/lower/arith/aggregate.rs
+@@ -617,6 +617,7 @@ fn null_member(cx: &SelectCx<'_>, at: InstId, ty: TypeId) -> Result<ArithStrateg
+     match cx.lowered_repr(Value::Inst(at), ty)? {
+         d @ (DemoteTy::FatPtr { .. }
+         | DemoteTy::Address
++        | DemoteTy::AddressWords
+         | DemoteTy::HandleIndex
+         | DemoteTy::ArenaOffset) => Ok(ArithStrategy::Null(d)),
+         _ => Err(not_lowered()),
+@@ -768,6 +769,7 @@ pub fn null_value(
+     match d {
+         DemoteTy::FatPtr { .. }
+         | DemoteTy::Address
++        | DemoteTy::AddressWords
+         | DemoteTy::HandleIndex
+         | DemoteTy::ArenaOffset => zero_value(cx, fb, d),
+         _ => Err(cx.fail("a null pointer in a representation of no pointer")),
+@@ -778,7 +780,7 @@ pub fn null_value(
+ /// arith zero, or a composite of its members' zeros.
+ fn zero_value(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, d: &DemoteTy) -> BResult<SValue> {
+     match d {
+-        DemoteTy::FatPtr { .. } | DemoteTy::Address => {
++        DemoteTy::FatPtr { .. } | DemoteTy::Address | DemoteTy::AddressWords => {
+             match crate::lower::access::pointer::null_value(fb, d)? {
+                 Some(x) => Ok(x),
+                 None => Err(cx.fail("a null fat pointer without a value")),
+@@ -792,6 +794,7 @@ fn zero_value(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, d: &DemoteTy) -
+                     p,
+                     DemoteTy::FatPtr { .. }
+                         | DemoteTy::Address
++                        | DemoteTy::AddressWords
+                         | DemoteTy::HandleIndex
+                         | DemoteTy::ArenaOffset
+                         | DemoteTy::Composite(_)
+diff --git a/crates/metal2vulkan/src/lower/arith/legal.rs b/crates/metal2vulkan/src/lower/arith/legal.rs
+index d11e7f8..22305b4 100644
+--- a/crates/metal2vulkan/src/lower/arith/legal.rs
++++ b/crates/metal2vulkan/src/lower/arith/legal.rs
+@@ -882,6 +882,7 @@ pub fn spirv_type(mb: &mut ModuleBuilder, d: &DemoteTy) -> BResult<Option<TypeId
+         // A pointer member of a member-wise phi's composite is the access family's.
+         DemoteTy::FatPtr { .. }
+         | DemoteTy::Address
++        | DemoteTy::AddressWords
+         | DemoteTy::ArenaOffset
+         | DemoteTy::HandleIndex => return crate::lower::access::spirv_type(mb, d),
+     }))
+diff --git a/crates/metal2vulkan/src/lower/dispatch.rs b/crates/metal2vulkan/src/lower/dispatch.rs
+index 86404b0..974e02f 100644
+--- a/crates/metal2vulkan/src/lower/dispatch.rs
++++ b/crates/metal2vulkan/src/lower/dispatch.rs
+@@ -991,9 +991,11 @@ pub struct KernelDecl {
+     object_grid: bool,
+     /// A function whose threadgroup may be partial ([`DispatchPlan::partial_groups`]).
+     partial_groups: bool,
+-    /// Its threadgroups run whole, its invocations past the grid return
++    /// Run its threadgroups whole, its invocations past the grid return
+     /// ([`DispatchPlan::grid_edge`]).
+     grid_edge: bool,
++    /// Whether the target profile supports `shaderInt64`.
++    int64: bool,
+ }
+ 
+ /// Declare the kernel's workgroup size (module scope, before the entry is declared), its
+@@ -1007,7 +1009,12 @@ pub fn declare(
+         return Ok(Declared::default());
+     };
+     Ok(Declared {
+-        kernel: Some(KernelDecl::declare(mb, dp, &SpecDefaults::default())?),
++        kernel: Some(KernelDecl::declare_for(
++            mb,
++            dp,
++            &SpecDefaults::default(),
++            plan.families.access.int64,
++        )?),
+     })
+ }
+ 
+@@ -1247,6 +1254,15 @@ impl KernelDecl {
+         mb: &mut ModuleBuilder,
+         dp: &DispatchPlan,
+         defaults: &SpecDefaults,
++    ) -> BResult<KernelDecl> {
++        Self::declare_for(mb, dp, defaults, true)
++    }
++
++    pub fn declare_for(
++        mb: &mut ModuleBuilder,
++        dp: &DispatchPlan,
++        defaults: &SpecDefaults,
++        int64: bool,
+     ) -> BResult<KernelDecl> {
+         let u32_ = mb.ty(Type::Int {
+             width: 32,
+@@ -1357,6 +1373,7 @@ impl KernelDecl {
+             object_grid: dp.object_grid,
+             partial_groups: dp.partial_groups,
+             grid_edge: dp.grid_edge,
++            int64,
+         })
+     }
+ 
+@@ -1384,18 +1401,7 @@ impl KernelDecl {
+         let group = fb.binary(BinOp::IAdd, group, wx?)?;
+         let first = fb.binary(BinOp::IMul, group, n)?;
+         let at = fb.binary(BinOp::IAdd, first, index)?;
+-        let u64_ = fb.module().ty(Type::Int {
+-            width: 64,
+-            signed: false,
+-        })?;
+-        let at = fb.convert(ConvOp::UConvert, at, u64_)?;
+-        let bytes = fb.module().constant(Constant::Scalar {
+-            ty: u64_,
+-            bits: ConstBits(u64::from(slot_bytes)),
+-        })?;
+-        let bytes = fb.module().const_value(bytes)?;
+-        let offset = fb.binary(BinOp::IMul, at, bytes)?;
+-        fb.binary(BinOp::IAdd, arena, offset)
++        crate::lower::access::psb::mul_u32_add(fb, arena, at, slot_bytes)
+     }
+ 
+     fn load(&self, fb: &mut FunctionBuilder<'_>, g: Option<GlobalId>) -> BResult<SValue> {
+@@ -1969,10 +1975,6 @@ impl KernelDecl {
+         fb: &mut FunctionBuilder<'_>,
+         region: &mut RegionFn<'_>,
+     ) -> BResult<(SValue, SValue)> {
+-        let u64_ = fb.module().ty(Type::Int {
+-            width: 64,
+-            signed: false,
+-        })?;
+         let u32_ = fb.module().ty(Type::Int {
+             width: 32,
+             signed: false,
+@@ -1997,6 +1999,107 @@ impl KernelDecl {
+         let [wx, wy, wz] = part(fb, wg)?;
+         let [nx, ny, nz] = part(fb, groups)?;
+         let [gx, gy, gz] = part(fb, grid)?;
++        if !self.int64 {
++            use crate::air::ir::IntPredicate;
++            use crate::lower::arith::wide::{self, Pair};
++            let f64 = wide::wide_form(64, 1);
++            let z = Self::k(fb, 0)?;
++            let one = Self::k(fb, 1)?;
++            let p = |v: SValue| Pair { lo: v, hi: z };
++            let limit = Pair { lo: z, hi: one };
++            let limit_v = wide::join(fb, f64, limit)?;
++            let row = fb.binary(BinOp::BitwiseOr, wy, wz)?;
++            let first_row = fb.binary(BinOp::IEqual, row, z)?;
++            let start = wide::mul(fb, p(wx), p(n))?;
++            let end = wide::add(fb, start, p(n))?;
++            let end_v = wide::join(fb, f64, end)?;
++            let below = wide::int_compare(fb, IntPredicate::Ule, f64, end_v, limit_v)?;
++            let row_fits = fb.binary(BinOp::LogicalAnd, first_row, below)?;
++            let first: ArmFn<'_, ()> = Box::new(move |fb, _| {
++                let index = fb.binary(BinOp::IAdd, start.lo, lin)?;
++                let x = fb.binary(BinOp::UMod, index, gx)?;
++                let row = fb.binary(BinOp::UDiv, index, gx)?;
++                let y = fb.binary(BinOp::UMod, row, gy)?;
++                let z = fb.binary(BinOp::UDiv, row, gy)?;
++                let inside = fb.binary(BinOp::ULessThan, z, gz)?;
++                Ok(ArmEnd::FallThrough(vec![x, y, z, inside]))
++            });
++            let narrow: ArmFn<'_, ()> = Box::new(move |fb, _| {
++                let group = fb.binary(BinOp::IMul, wz, ny)?;
++                let group = fb.binary(BinOp::IAdd, group, wy)?;
++                let group = fb.binary(BinOp::IMul, group, nx)?;
++                let group = fb.binary(BinOp::IAdd, group, wx)?;
++                let first = fb.binary(BinOp::IMul, group, n)?;
++                let index = fb.binary(BinOp::IAdd, first, lin)?;
++                let x = fb.binary(BinOp::UMod, index, gx)?;
++                let row = fb.binary(BinOp::UDiv, index, gx)?;
++                let y = fb.binary(BinOp::UMod, row, gy)?;
++                let z = fb.binary(BinOp::UDiv, row, gy)?;
++                let inside = fb.binary(BinOp::ULessThan, z, gz)?;
++                Ok(ArmEnd::FallThrough(vec![x, y, z, inside]))
++            });
++            let wide_arm: ArmFn<'_, ()> = Box::new(move |fb, _| {
++                let z = Self::k(fb, 0)?;
++                let pw = |v: SValue| Pair { lo: v, hi: z };
++                let group = wide::mul(fb, pw(wz), pw(ny))?;
++                let group = wide::add(fb, group, pw(wy))?;
++                let group = wide::mul(fb, group, pw(nx))?;
++                let group = wide::add(fb, group, pw(wx))?;
++                let first = wide::mul(fb, group, pw(n))?;
++                let index = wide::add(fb, first, pw(lin))?;
++                let (row_lo, row_hi, x) = Self::divmod_64_by_32(fb, [index.lo, index.hi], gx)?;
++                let (z_lo, z_hi, y) = Self::divmod_64_by_32(fb, [row_lo, row_hi], gy)?;
++                let small = fb.binary(BinOp::IEqual, z_hi, z)?;
++                let below = fb.binary(BinOp::ULessThan, z_lo, gz)?;
++                let inside = fb.binary(BinOp::LogicalAnd, small, below)?;
++                Ok(ArmEnd::FallThrough(vec![x, y, z_lo, inside]))
++            });
++            let rest: ArmFn<'_, ()> = Box::new(move |fb, _| {
++                let f64 = wide::wide_form(64, 1);
++                let z = Self::k(fb, 0)?;
++                let pw = |v: SValue| Pair { lo: v, hi: z };
++                let a = wide::mul(fb, pw(nx), pw(ny))?;
++                let b = wide::mul(fb, a, pw(nz))?;
++                let c = wide::mul(fb, b, pw(n))?;
++                let fa = wide::int_compare(
++                    fb,
++                    IntPredicate::Ule,
++                    f64,
++                    wide::join(fb, f64, a)?,
++                    limit_v,
++                )?;
++                let fbb = wide::int_compare(
++                    fb,
++                    IntPredicate::Ule,
++                    f64,
++                    wide::join(fb, f64, b)?,
++                    limit_v,
++                )?;
++                let fc = wide::int_compare(
++                    fb,
++                    IntPredicate::Ule,
++                    f64,
++                    wide::join(fb, f64, c)?,
++                    limit_v,
++                )?;
++                let fits = fb.binary(BinOp::LogicalAnd, fa, fbb)?;
++                let fits = fb.binary(BinOp::LogicalAnd, fits, fc)?;
++                let merged = fb.if_(&mut (), fits, narrow, Some(wide_arm))?.0;
++                Ok(ArmEnd::FallThrough(merged))
++            });
++            let merged = fb.if_(&mut (), row_fits, first, Some(rest))?.0;
++            let [x, y, z, inside] = merged[..] else {
++                return Err(crate::spirv::error::BuildError::Dangling(
++                    crate::spirv::error::Dangling::Value(SValue::new(u32::MAX)),
++                ));
++            };
++            let pos = fb.composite_construct(self.uvec3, &[x, y, z])?;
++            return Ok((pos, inside));
++        }
++        let u64_ = fb.module().ty(Type::Int {
++            width: 64,
++            signed: false,
++        })?;
+         let w = |fb: &mut FunctionBuilder<'_>, v: SValue| fb.convert(ConvOp::UConvert, v, u64_);
+         let limit = fb.module().constant(Constant::Scalar {
+             ty: u64_,
+@@ -2182,6 +2285,52 @@ impl KernelDecl {
+         fb: &mut FunctionBuilder<'_>,
+         region: &mut RegionFn<'_>,
+     ) -> BResult<(SValue, SValue)> {
++        let wg = self.load(fb, self.workgroup_id)?;
++        let dispatched = self.load(fb, self.num_workgroups)?;
++        let r = region(fb)?;
++        let counts = match self.draw_index {
++            Some(_) => {
++                let runs = fb.composite_extract(r, &[0])?;
++                fb.vector_shuffle(runs, runs, &[0, 1, 2])?
++            }
++            None => {
++                let threads = fb.composite_extract(r, &[1])?;
++                let threads = fb.vector_shuffle(threads, threads, &[0, 1, 2])?;
++                let s = self.size3(fb)?;
++                fb.binary(BinOp::UDiv, threads, s)?
++            }
++        };
++        if !self.int64 {
++            use crate::lower::arith::wide::{self, Pair};
++            let z = Self::k(fb, 0)?;
++            let pw = |v: SValue| Pair { lo: v, hi: z };
++            let ex = |fb: &mut FunctionBuilder<'_>, v: SValue, i: u32| -> BResult<SValue> {
++                fb.composite_extract(v, &[i])
++            };
++            let [wx, wy, wz] = [pw(ex(fb, wg, 0)?), pw(ex(fb, wg, 1)?), pw(ex(fb, wg, 2)?)];
++            let [nx, ny] = [pw(ex(fb, dispatched, 0)?), pw(ex(fb, dispatched, 1)?)];
++            let index = wide::mul(fb, wz, ny)?;
++            let index = wide::add(fb, index, wy)?;
++            let index = wide::mul(fb, index, nx)?;
++            let mut index = wide::add(fb, index, wx)?;
++            if let Some(draw) = self.draw_index {
++                let piece = fb.module().global_value(draw)?;
++                let piece = fb.load(piece, MemAccess::default())?;
++                let nz = pw(ex(fb, dispatched, 2)?);
++                let size = wide::mul(fb, nx, ny)?;
++                let size = wide::mul(fb, size, nz)?;
++                let first = wide::mul(fb, pw(piece), size)?;
++                index = wide::add(fb, index, first)?;
++            }
++            let [cx, cy, cz] = [ex(fb, counts, 0)?, ex(fb, counts, 1)?, ex(fb, counts, 2)?];
++            let (row_lo, row_hi, x) = Self::divmod_64_by_32(fb, [index.lo, index.hi], cx)?;
++            let (z_lo, z_hi, y) = Self::divmod_64_by_32(fb, [row_lo, row_hi], cy)?;
++            let small = fb.binary(BinOp::IEqual, z_hi, z)?;
++            let below = fb.binary(BinOp::ULessThan, z_lo, cz)?;
++            let inside = fb.binary(BinOp::LogicalAnd, small, below)?;
++            let pos = fb.composite_construct(self.uvec3, &[x, y, z_lo])?;
++            return Ok((pos, inside));
++        }
+         let u64_ = fb.module().ty(Type::Int {
+             width: 64,
+             signed: false,
+@@ -2190,8 +2339,6 @@ impl KernelDecl {
+             let x = fb.composite_extract(v, &[axis])?;
+             fb.convert(ConvOp::UConvert, x, u64_)
+         };
+-        let wg = self.load(fb, self.workgroup_id)?;
+-        let dispatched = self.load(fb, self.num_workgroups)?;
+         let [wx, wy, wz] = [wide(fb, wg, 0)?, wide(fb, wg, 1)?, wide(fb, wg, 2)?];
+         let [nx, ny] = [wide(fb, dispatched, 0)?, wide(fb, dispatched, 1)?];
+         let index = fb.binary(BinOp::IMul, wz, ny)?;
+@@ -2208,19 +2355,6 @@ impl KernelDecl {
+             let first = fb.binary(BinOp::IMul, piece, size)?;
+             index = fb.binary(BinOp::IAdd, index, first)?;
+         }
+-        let r = region(fb)?;
+-        let counts = match self.draw_index {
+-            Some(_) => {
+-                let runs = fb.composite_extract(r, &[0])?;
+-                fb.vector_shuffle(runs, runs, &[0, 1, 2])?
+-            }
+-            None => {
+-                let threads = fb.composite_extract(r, &[1])?;
+-                let threads = fb.vector_shuffle(threads, threads, &[0, 1, 2])?;
+-                let s = self.size3(fb)?;
+-                fb.binary(BinOp::UDiv, threads, s)?
+-            }
+-        };
+         let [cx, cy, cz] = [
+             wide(fb, counts, 0)?,
+             wide(fb, counts, 1)?,
+diff --git a/crates/metal2vulkan/src/lower/emit.rs b/crates/metal2vulkan/src/lower/emit.rs
+index a526d00..5000746 100644
+--- a/crates/metal2vulkan/src/lower/emit.rs
++++ b/crates/metal2vulkan/src/lower/emit.rs
+@@ -111,13 +111,16 @@ fn declare(mb: &mut ModuleBuilder, plan: &Plan) -> BResult<Declared> {
+         width: 32,
+         signed: false,
+     })?;
++    let int64 = plan.families.access.int64;
+     for f in &plan.push.fields {
+         let PushLoc::Push { offset } = f.loc else {
+             continue;
+         };
+         let ty = match crate::lower::push::shape(f.field) {
+             crate::lower::push::FieldShape::U32 => u32_,
+-            // Interned only when placed: a 64-bit type requires `shaderInt64`.
++            crate::lower::push::FieldShape::U64 if !int64 => {
++                mb.ty(Type::Vector { elem: u32_, len: 2 })?
++            }
+             crate::lower::push::FieldShape::U64 => mb.ty(Type::Int {
+                 width: 64,
+                 signed: false,
+@@ -1331,6 +1334,7 @@ impl CodeEmitter for Emitter<'_> {
+         let found = match ty {
+             DemoteTy::FatPtr { .. }
+             | DemoteTy::Address
++            | DemoteTy::AddressWords
+             | DemoteTy::ArenaOffset
+             | DemoteTy::HandleIndex => access::spirv_type(m, ty)?,
+             _ => arith::spirv_type(m, ty)?,
+diff --git a/crates/metal2vulkan/src/lower/push.rs b/crates/metal2vulkan/src/lower/push.rs
+index 4a531d1..93d29e1 100644
+--- a/crates/metal2vulkan/src/lower/push.rs
++++ b/crates/metal2vulkan/src/lower/push.rs
+@@ -460,6 +460,19 @@ pub(crate) fn tail_never_pushed(
+             let ones = fb.module().const_value(ones)?;
+             fb.binary(BinOp::IEqual, both, ones)?
+         }
++        (_, FieldShape::U64)
++            if matches!(
++                fb.module().types().get(fb.value_ty(value)?),
++                Ok(crate::spirv::ir::Type::Vector { .. })
++            ) =>
++        {
++            let low = fb.composite_extract(value, &[0])?;
++            let high = fb.composite_extract(value, &[1])?;
++            let both = fb.binary(BinOp::BitwiseAnd, low, high)?;
++            let ones = fb.u32_const(u32::MAX)?;
++            let ones = fb.module().const_value(ones)?;
++            fb.binary(BinOp::IEqual, both, ones)?
++        }
+         (_, FieldShape::U64) => {
+             let ty = fb.uint_ty(64)?;
+             let ones = fb.module().constant(Constant::Scalar {
+diff --git a/crates/metal2vulkan/src/lower/stage_io/mod.rs b/crates/metal2vulkan/src/lower/stage_io/mod.rs
+index a553e74..176d9fc 100644
+--- a/crates/metal2vulkan/src/lower/stage_io/mod.rs
++++ b/crates/metal2vulkan/src/lower/stage_io/mod.rs
+@@ -1205,8 +1205,7 @@ fn indirect_range(
+     };
+     let at = fb.device_place_read_only(range, u32_)?;
+     let location = fb.load(at, read)?;
+-    let four = crate::memory::roots::k64(fb, 4)?;
+-    let next = fb.binary(BinOp::IAdd, range, four)?;
++    let next = crate::lower::access::psb::add_const(fb, range, 4)?;
+     let at = fb.device_place_read_only(next, u32_)?;
+     let length = fb.load(at, read)?;
+     let into = fb.binary(BinOp::ISub, command, location)?;
+@@ -2037,34 +2036,20 @@ pub(crate) fn read_captured_index(
+     let Some(c) = cx.plan.families.stage_io.captured_index else {
+         return Err(cx.fail("an index read without its plan"));
+     };
+-    let u64_ = fb.module().ty(SType::Int {
+-        width: 64,
+-        signed: false,
+-    })?;
+     let u32_ = fb.module().ty(SType::Int {
+         width: 32,
+         signed: false,
+     })?;
+-    let k64 = |fb: &mut FunctionBuilder<'_>, x: u64| -> BResult<SValue> {
+-        let k = fb.module().constant(Constant::Scalar {
+-            ty: u64_,
+-            bits: ConstBits(x),
+-        })?;
+-        fb.module().const_value(k)
+-    };
+     let k32 = |fb: &mut FunctionBuilder<'_>, x: u32| crate::memory::leaf::k32(fb, x);
+     let g = global(cx, c.vertex)?;
+     let p = fb.module().global_value(g)?;
+     let vertex = fb.load(p, MemAccess::default())?;
+-    let position = fb.convert(ConvOp::UConvert, vertex, u64_)?;
+-    let size = match c.ty {
++    let size: u32 = match c.ty {
+         crate::metal::IndexType::UInt16 => 2,
+         crate::metal::IndexType::UInt32 => 4,
+     };
+-    let size = k64(fb, size)?;
+-    let offset = fb.binary(BinOp::IMul, position, size)?;
+     let base = cx.push_field(fb, PushField::CaptureIndexAddress)?;
+-    let at = fb.binary(BinOp::IAdd, base, offset)?;
++    let at = crate::lower::access::psb::mul_u32_add(fb, base, vertex, size)?;
+     let aligned = MemAccess {
+         aligned: Some(4),
+         ..MemAccess::default()
+@@ -2075,12 +2060,11 @@ pub(crate) fn read_captured_index(
+             fb.load(place, aligned)
+         }
+         crate::metal::IndexType::UInt16 => {
+-            let mask = k64(fb, !3)?;
+-            let word_at = fb.binary(BinOp::BitwiseAnd, at, mask)?;
++            let (word_at, _) = crate::lower::access::psb::split_word(fb, at)?;
+             let place = fb.device_place(word_at, u32_)?;
+             let word = fb.load(place, aligned)?;
+             // Bit 1 of the address selects the word's high half: a shift of 0 or 16.
+-            let low = fb.convert(ConvOp::UConvert, at, u32_)?;
++            let low = crate::lower::access::psb::low_word(fb, at)?;
+             let two = k32(fb, 2)?;
+             let half = fb.binary(BinOp::BitwiseAnd, low, two)?;
+             let three = k32(fb, 3)?;
+@@ -2139,27 +2123,41 @@ pub(crate) fn read_listed_base(
+         return Err(cx.fail("a list's base vertex read without its plan"));
+     };
+     let first = load_first_vertex(cx, fb, first)?;
+-    let u64_ = fb.module().ty(SType::Int {
+-        width: 64,
+-        signed: false,
+-    })?;
+     let u32_ = fb.module().ty(SType::Int {
+         width: 32,
+         signed: false,
+     })?;
+-    let k64 = |fb: &mut FunctionBuilder<'_>, x: u64| -> BResult<SValue> {
+-        let k = fb.module().constant(Constant::Scalar {
+-            ty: u64_,
+-            bits: ConstBits(x),
++    let base = cx.push_field(fb, PushField::CaptureIndexAddress)?;
++    let at = if crate::lower::access::psb::is_words(fb, base)? {
++        let four = crate::memory::leaf::k32(fb, 4)?;
++        let prod = fb.binary(BinOp::UMulExtended, first, four)?;
++        let lo = fb.composite_extract(prod, &[0])?;
++        let hi = fb.composite_extract(prod, &[1])?;
++        let zero = crate::memory::leaf::k32(fb, 0)?;
++        let diff = crate::lower::arith::wide::sub(
++            fb,
++            crate::lower::arith::wide::Pair { lo, hi },
++            crate::lower::arith::wide::Pair { lo: four, hi: zero },
++        )?;
++        crate::lower::access::psb::add_pair(fb, base, diff.lo, diff.hi)?
++    } else {
++        let u64_ = fb.module().ty(SType::Int {
++            width: 64,
++            signed: false,
+         })?;
+-        fb.module().const_value(k)
++        let k64 = |fb: &mut FunctionBuilder<'_>, x: u64| -> BResult<SValue> {
++            let k = fb.module().constant(Constant::Scalar {
++                ty: u64_,
++                bits: ConstBits(x),
++            })?;
++            fb.module().const_value(k)
++        };
++        let first = fb.convert(ConvOp::UConvert, first, u64_)?;
++        let four = k64(fb, 4)?;
++        let offset = fb.binary(BinOp::IMul, first, four)?;
++        let offset = fb.binary(BinOp::ISub, offset, four)?;
++        fb.binary(BinOp::IAdd, base, offset)?
+     };
+-    let first = fb.convert(ConvOp::UConvert, first, u64_)?;
+-    let four = k64(fb, 4)?;
+-    let offset = fb.binary(BinOp::IMul, first, four)?;
+-    let offset = fb.binary(BinOp::ISub, offset, four)?;
+-    let base = cx.push_field(fb, PushField::CaptureIndexAddress)?;
+-    let at = fb.binary(BinOp::IAdd, base, offset)?;
+     let place = fb.device_place(at, u32_)?;
+     fb.load(
+         place,
+diff --git a/crates/metal2vulkan/src/memory/alloca.rs b/crates/metal2vulkan/src/memory/alloca.rs
+index 0828b9f..29a76cd 100644
+--- a/crates/metal2vulkan/src/memory/alloca.rs
++++ b/crates/metal2vulkan/src/memory/alloca.rs
+@@ -160,7 +160,7 @@ impl TypedTy {
+                     round_to(sum, size.next_power_of_two().min(16)).saturating_add(size)
+                 }),
+                 DemoteTy::FatPtr { .. } => 16,
+-                DemoteTy::Address => 8,
++                DemoteTy::Address | DemoteTy::AddressWords => 8,
+                 DemoteTy::ArenaOffset | DemoteTy::HandleIndex => 4,
+             }
+         }
+diff --git a/crates/metal2vulkan/src/pipeline/link/tessellation/control.rs b/crates/metal2vulkan/src/pipeline/link/tessellation/control.rs
+index 76ae692..f5afbc8 100644
+--- a/crates/metal2vulkan/src/pipeline/link/tessellation/control.rs
++++ b/crates/metal2vulkan/src/pipeline/link/tessellation/control.rs
+@@ -322,22 +322,35 @@ pub struct Sources {
+ /// index buffers, the push fields at `c.push_offset`, and the push block; in the address form, the
+ /// push fields of [`address_fields`] and the push block alone.
+ pub fn declare_sources(mb: &mut ModuleBuilder, c: &Control) -> BResult<Sources> {
++    declare_sources_for(mb, c, true)
++}
++
++/// [`declare_sources`] with `uvec2` for `TessellationFactorAddress` when `!int64`.
++pub fn declare_sources_for(
++    mb: &mut ModuleBuilder,
++    c: &Control,
++    int64: bool,
++) -> BResult<Sources> {
+     let u32_ = mb.ty(Type::Int {
+         width: 32,
+         signed: false,
+     })?;
+     let f32_ = mb.ty(Type::Float { width: 32 })?;
+     if c.addressed {
+-        let u64_ = mb.ty(Type::Int {
+-            width: 64,
+-            signed: false,
+-        })?;
++        let addr_ty = if int64 {
++            mb.ty(Type::Int {
++                width: 64,
++                signed: false,
++            })?
++        } else {
++            crate::lower::access::psb::words_ty(mb)?
++        };
+         let mut members = [0; 6];
+         for (field, at) in address_fields(c.step, c.scale_enabled) {
+             let (k, ty) = match field {
+                 PushField::TessellationFactorInstanceStride => (1, u32_),
+                 PushField::TessellationFactorScale => (2, f32_),
+-                _ => (0, u64_),
++                _ => (0, addr_ty),
+             };
+             members[k] = mb.push_member(field, ty, c.push_offset + at)?.index;
+         }
+@@ -665,39 +678,17 @@ fn factor_address(
+     let Some(offset) = offset else {
+         return Ok(base);
+     };
+-    let u64_ = fb.module().ty(Type::Int {
+-        width: 64,
+-        signed: false,
+-    })?;
+-    let wide = fb.convert(ConvOp::UConvert, offset, u64_)?;
+-    fb.binary(BinOp::IAdd, base, wide)
++    crate::lower::access::psb::add_u32(fb, base, offset)
+ }
+ 
+-/// The `count` factors' `half` bits (each a `uint`) at the even device address `address` (a
+-/// `u64`), as [`factor_halves`] reads them from a bound buffer: the words from the one that holds
+-/// the address to the one that holds the last factor's byte, each loaded through a read-only
+-/// `PhysicalStorageBuffer` pointer, unpacked low half first, from that word's high half where the
+-/// address is 2 past a multiple of 4.
++/// The `count` factors' `half` bits (each a `uint`) at the even device address `address`, as
++/// [`factor_halves`] reads them from a bound buffer.
+ fn address_halves(
+     fb: &mut FunctionBuilder<'_>,
+     address: Value,
+     count: usize,
+ ) -> BResult<Vec<Value>> {
+-    let u32_ = uint(fb)?;
+-    let u64_ = fb.module().ty(Type::Int {
+-        width: 64,
+-        signed: false,
+-    })?;
+-    let k64 = |fb: &mut FunctionBuilder<'_>, v: u64| -> BResult<Value> {
+-        let c = fb.module().constant(Constant::Scalar {
+-            ty: u64_,
+-            bits: ConstBits(v),
+-        })?;
+-        fb.module().const_value(c)
+-    };
+-    let aligned = k64(fb, !3)?;
+-    let first = fb.binary(BinOp::BitwiseAnd, address, aligned)?;
+-    let low = fb.convert(ConvOp::UConvert, address, u32_)?;
++    let (first, low) = crate::lower::access::psb::split_word(fb, address)?;
+     let two = ku(fb, 2)?;
+     let high = fb.binary(BinOp::BitwiseAnd, low, two)?;
+     let zero = ku(fb, 0)?;
+@@ -706,12 +697,12 @@ fn address_halves(
+     let sixteen = ku(fb, 16)?;
+     let words = (count + 1).div_ceil(2);
+     let mut unpacked = Vec::with_capacity(count + 2);
++    let u32_ = uint(fb)?;
+     for k in 0..words {
+         let at = match k {
+             0 => first,
+             _ => {
+-                let offset = k64(fb, 4 * k as u64)?;
+-                let at = fb.binary(BinOp::IAdd, first, offset)?;
++                let at = crate::lower::access::psb::add_const(fb, first, 4 * k as u64)?;
+                 // The word past the factors' last is read only where they start 2 past a
+                 // multiple of 4; elsewhere the first word is read again, so every word read
+                 // holds a factor's byte.
+@@ -817,8 +808,13 @@ pub fn vertex_module() -> BResult<TypedModule> {
+ 
+ /// The synthesized tessellation control stage of `c` (the module docs).
+ pub fn control_module(c: &Control) -> BResult<TypedModule> {
++    control_module_for(c, true)
++}
++
++/// [`control_module`] for a device with or without `shaderInt64`.
++pub fn control_module_for(c: &Control, int64: bool) -> BResult<TypedModule> {
+     let mut mb = ModuleBuilder::new();
+-    let src = declare_sources(&mut mb, c)?;
++    let src = declare_sources_for(&mut mb, c, int64)?;
+     let u32_ = mb.ty(Type::Int {
+         width: 32,
+         signed: false,
+diff --git a/crates/metal2vulkan/src/pipeline/link/tessellation/mod.rs b/crates/metal2vulkan/src/pipeline/link/tessellation/mod.rs
+index 0a779eb..d209fa0 100644
+--- a/crates/metal2vulkan/src/pipeline/link/tessellation/mod.rs
++++ b/crates/metal2vulkan/src/pipeline/link/tessellation/mod.rs
+@@ -405,7 +405,7 @@ pub fn synthesized_stages(
+     let modules = [
+         (control::vertex_module()?, vk::ShaderStage::VERTEX),
+         (
+-            control::control_module(c)?,
++            control::control_module_for(c, p.fields().leaf.int64)?,
+             vk::ShaderStage::TESSELLATION_CONTROL,
+         ),
+     ];
+diff --git a/crates/metal2vulkan/src/pipeline/own.rs b/crates/metal2vulkan/src/pipeline/own.rs
+index b1f68e3..71ba10b 100644
+--- a/crates/metal2vulkan/src/pipeline/own.rs
++++ b/crates/metal2vulkan/src/pipeline/own.rs
+@@ -53,8 +53,9 @@ impl ExecutionCounts {
+ ///
+ /// Err: what the verifier finds the profile lacks.
+ pub fn own_kernel(kernel: OwnKernel, profile: &DeviceProfile) -> Result<Vec<u32>, Error> {
++    let int64 = profile.fields().leaf.int64;
+     let module = match kernel {
+-        OwnKernel::ExecutionCounts => execution_counts()?,
++        OwnKernel::ExecutionCounts => execution_counts_for(int64)?,
+     };
+     let mut meter = Meter::new(&Budget::default());
+     crate::spirv::verify::verify(&module, profile, &mut meter)?;
+@@ -71,13 +72,7 @@ fn k32(fb: &mut FunctionBuilder<'_>, v: u32) -> BResult<Value> {
+ /// The `u32` at `offset` bytes past device address `address`, which nothing writes while the
+ /// kernel runs.
+ fn word(fb: &mut FunctionBuilder<'_>, u32_: TypeId, address: Value, offset: u32) -> BResult<Value> {
+-    let at = match offset {
+-        0 => address,
+-        offset => {
+-            let offset = crate::memory::roots::k64(fb, u64::from(offset))?;
+-            fb.binary(BinOp::IAdd, address, offset)?
+-        }
+-    };
++    let at = crate::lower::access::psb::add_const(fb, address, u64::from(offset))?;
+     let place = fb.device_place_read_only(at, u32_)?;
+     let access = MemAccess {
+         aligned: Some(4),
+@@ -94,18 +89,26 @@ fn umin(fb: &mut FunctionBuilder<'_>, a: Value, b: Value) -> BResult<Value> {
+ 
+ /// [`OwnKernel::ExecutionCounts`].
+ fn execution_counts() -> BResult<TypedModule> {
++    execution_counts_for(true)
++}
++
++fn execution_counts_for(int64: bool) -> BResult<TypedModule> {
+     let mut mb = ModuleBuilder::new();
+     let u32_ = mb.ty(Type::Int {
+         width: 32,
+         signed: false,
+     })?;
+-    let u64_ = mb.ty(Type::Int {
+-        width: 64,
+-        signed: false,
+-    })?;
++    let addr_ty = if int64 {
++        mb.ty(Type::Int {
++            width: 64,
++            signed: false,
++        })?
++    } else {
++        crate::lower::access::psb::words_ty(&mut mb)?
++    };
+     let uvec3 = mb.ty(Type::Vector { elem: u32_, len: 3 })?;
+     let void = mb.ty(Type::Void)?;
+-    let field = mb.push_member(PushField::ArgumentTableAddress, u64_, 0)?;
++    let field = mb.push_member(PushField::ArgumentTableAddress, addr_ty, 0)?;
+     let push = mb.push_global()?;
+     let group = mb.builtin(crate::spv::BuiltIn::WorkgroupId, IoDir::Input, uvec3)?;
+     let mut fb = mb.function(void)?;
+@@ -113,7 +116,7 @@ fn execution_counts() -> BResult<TypedModule> {
+     let member = k32(&mut fb, field.index)?;
+     let at = fb.access_chain(base, &[member])?;
+     let block = fb.load(at, MemAccess::default())?;
+-    let range_at = fb.device_place_read_only(block, u64_)?;
++    let range_at = fb.device_place_read_only(block, addr_ty)?;
+     let eight = MemAccess {
+         aligned: Some(8),
+         ..MemAccess::default()
+@@ -146,8 +149,7 @@ fn execution_counts() -> BResult<TypedModule> {
+     let offset = fb.binary(BinOp::IMul, p, four)?;
+     let counts = k32(&mut fb, ExecutionCounts::COUNTS_AT)?;
+     let offset = fb.binary(BinOp::IAdd, offset, counts)?;
+-    let offset = fb.convert(ConvOp::UConvert, offset, u64_)?;
+-    let to = fb.binary(BinOp::IAdd, block, offset)?;
++    let to = crate::lower::access::psb::add_u32(&mut fb, block, offset)?;
+     let to = fb.device_place(to, u32_)?;
+     let access = MemAccess {
+         aligned: Some(4),
+diff --git a/crates/metal2vulkan/src/spirv/builder/ops/memory.rs b/crates/metal2vulkan/src/spirv/builder/ops/memory.rs
+index 8e08770..c06a3e5 100644
+--- a/crates/metal2vulkan/src/spirv/builder/ops/memory.rs
++++ b/crates/metal2vulkan/src/spirv/builder/ops/memory.rs
+@@ -154,7 +154,11 @@ impl FunctionBuilder<'_> {
+             class: StorageClass::PhysicalStorageBuffer,
+             pointee: block,
+         })?;
+-        let base = self.convert(ConvOp::ConvertUToPtr, addr, ptr)?;
++        let conv = match self.mb().types().get(self.value_ty(addr)?)? {
++            Type::Vector { .. } => ConvOp::Bitcast,
++            _ => ConvOp::ConvertUToPtr,
++        };
++        let base = self.convert(conv, addr, ptr)?;
+         let zero = self.u32_const(0)?;
+         let zero = self.module().const_value(zero)?;
+         self.access_chain(base, &[zero])
+diff --git a/crates/metal2vulkan/src/spirv/ids.rs b/crates/metal2vulkan/src/spirv/ids.rs
+index a675882..9a5600d 100644
+--- a/crates/metal2vulkan/src/spirv/ids.rs
++++ b/crates/metal2vulkan/src/spirv/ids.rs
+@@ -77,6 +77,9 @@ pub enum DemoteTy {
+     /// A device address `u64`: a wide buffer pointer under the identity domains, where a pointer
+     /// is the address it holds.
+     Address,
++    /// A device address held as `(low, high)` `uvec2` under the identity domains without
++    /// `shaderInt64`.
++    AddressWords,
+     /// A workgroup or private arena offset `u32`.
+     ArenaOffset,
+     /// A handle-table index `u32`.
+diff --git a/crates/metal2vulkan/src/spirv/requirements/writes.rs b/crates/metal2vulkan/src/spirv/requirements/writes.rs
+index 0d14915..edfd5b7 100644
+--- a/crates/metal2vulkan/src/spirv/requirements/writes.rs
++++ b/crates/metal2vulkan/src/spirv/requirements/writes.rs
+@@ -150,7 +150,7 @@ impl<'m> Status<'m> {
+                     n.inst,
+                     Inst::AccessChain { .. }
+                         | Inst::Convert {
+-                            op: ConvOp::ConvertUToPtr,
++                            op: ConvOp::ConvertUToPtr | ConvOp::Bitcast,
+                             ..
+                         }
+                         | Inst::Binary {
+@@ -186,7 +186,7 @@ impl<'m> Status<'m> {
+             v = match self.defs.get(&v) {
+                 Some(Inst::AccessChain { base, .. }) => *base,
+                 Some(Inst::Convert {
+-                    op: ConvOp::ConvertUToPtr,
++                    op: ConvOp::ConvertUToPtr | ConvOp::Bitcast,
+                     a,
+                     ..
+                 }) => *a,

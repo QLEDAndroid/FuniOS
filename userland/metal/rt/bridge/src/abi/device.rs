@@ -96,6 +96,27 @@ pub struct NmbDevice {
 
 static PANIC_NOTE: std::sync::atomic::AtomicPtr<c_void> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 
+fn emit_note(msg: &str) {
+    let note = PANIC_NOTE.load(std::sync::atomic::Ordering::Acquire);
+    if note.is_null() {
+        return;
+    }
+    // SAFETY: `note` was stored from an `extern "C" fn(*const c_char)`.
+    let note: extern "C" fn(*const c_char) = unsafe { std::mem::transmute(note) };
+    let clean = msg.replace('\0', " ");
+    let mut start = 0;
+    while start < clean.len() {
+        let mut end = (start + 55).min(clean.len());
+        while end < clean.len() && !clean.is_char_boundary(end) {
+            end -= 1;
+        }
+        if let Ok(cstr) = std::ffi::CString::new(&clean[start..end]) {
+            note(cstr.as_ptr());
+        }
+        start = end;
+    }
+}
+
 /// Sends each panic's message, place and thread to `note` before the panic unwinds, then runs the hook installed before (rt's
 /// threads catch no panic; on arm64e an unwind through them failed a pointer authentication, so the text is noted first).
 #[unsafe(no_mangle)]
@@ -105,16 +126,8 @@ pub extern "C" fn nmb_set_panic_note(note: Option<extern "C" fn(*const c_char)>)
     HOOK.call_once(|| {
         let earlier = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            let note = PANIC_NOTE.load(std::sync::atomic::Ordering::Acquire);
-            if !note.is_null() {
-                let thread = std::thread::current();
-                let text = format!("rust panic on {}: {info}", thread.name().unwrap_or("?")).replace('\0', " ");
-                if let Ok(text) = std::ffi::CString::new(text) {
-                    // SAFETY: `note` was stored from an `extern "C" fn(*const c_char)`.
-                    let note: extern "C" fn(*const c_char) = unsafe { std::mem::transmute(note) };
-                    note(text.as_ptr());
-                }
-            }
+            let thread = std::thread::current();
+            emit_note(&format!("rust panic on {}: {info}", thread.name().unwrap_or("?")));
             earlier(info);
         }));
     });
@@ -206,7 +219,13 @@ pub unsafe extern "C" fn nmb_device_open(loader: *const c_char, cache: *const c_
         }
         // SAFETY: the caller's contract.
         let (loader, cache) = unsafe { (CStr::from_ptr(loader), CStr::from_ptr(cache)) };
-        let device = boxed(open(&loader.to_string_lossy(), Some(&cache.to_string_lossy()))?);
+        let device = match open(&loader.to_string_lossy(), Some(&cache.to_string_lossy())) {
+            Ok(d) => boxed(d),
+            Err(why) => {
+                emit_note(&format!("nmb_device_open: {why}"));
+                return Err(why);
+            }
+        };
         // The process's device, for the plug-in's rows that name none (m2v_memory_census).
         CURRENT.store(device, std::sync::atomic::Ordering::Release);
         Ok(device)

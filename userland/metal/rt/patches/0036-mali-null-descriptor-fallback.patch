@@ -1,0 +1,534 @@
+diff --git a/crates/metal2vulkan-runtime/src/arrays.rs b/crates/metal2vulkan-runtime/src/arrays.rs
+index 10573ac..e6831ca 100644
+--- a/crates/metal2vulkan-runtime/src/arrays.rs
++++ b/crates/metal2vulkan-runtime/src/arrays.rs
+@@ -306,6 +306,49 @@ impl Grants {
+     }
+ }
+ 
++/// Dummy texture and texel-buffer views bound into unassigned slots when `nullDescriptor` is absent.
++#[derive(Clone, Copy, Default)]
++struct NullDescriptors {
++    sampled: vk::ImageView,
++    storage: vk::ImageView,
++    texels: vk::BufferView,
++    sampled_image: vk::Image,
++    storage_image: vk::Image,
++    texel_buffer: vk::Buffer,
++    memories: [vk::DeviceMemory; 3],
++}
++
++impl NullDescriptors {
++    unsafe fn destroy(&self, device: &ash::Device) {
++        // SAFETY: caller ensures the device is idle and set 1 / views are no longer in use.
++        unsafe {
++            if self.sampled != vk::ImageView::null() {
++                device.destroy_image_view(self.sampled, None);
++            }
++            if self.storage != vk::ImageView::null() {
++                device.destroy_image_view(self.storage, None);
++            }
++            if self.texels != vk::BufferView::null() {
++                device.destroy_buffer_view(self.texels, None);
++            }
++            if self.sampled_image != vk::Image::null() {
++                device.destroy_image(self.sampled_image, None);
++            }
++            if self.storage_image != vk::Image::null() {
++                device.destroy_image(self.storage_image, None);
++            }
++            if self.texel_buffer != vk::Buffer::null() {
++                device.destroy_buffer(self.texel_buffer, None);
++            }
++            for memory in self.memories {
++                if memory != vk::DeviceMemory::null() {
++                    device.free_memory(memory, None);
++                }
++            }
++        }
++    }
++}
++
+ /// Set 1, its layouts, its default samplers, and the grants of its indices.
+ pub(crate) struct Arrays {
+     /// Set 0's layout: empty, or, on a device that binds a kernel's buffer arguments
+@@ -323,6 +366,8 @@ pub(crate) struct Arrays {
+     pub(crate) compare: vk::Sampler,
+     /// Whether the sampled-texture array holds the second elements.
+     seconds: bool,
++    /// Dummy views used instead of null descriptors when `nullDescriptor` is absent.
++    null: NullDescriptors,
+     pub(crate) grants: Mutex<Grants>,
+     /// The sampler each sampler array's element at each index holds, plain, comparison and
+     /// integer texture, as last written: a default, or a sampler the index's owner holds, so a
+@@ -343,10 +388,27 @@ impl Arrays {
+         device: &ash::Device,
+         counters: &Counters,
+         (seconds, buffers): (bool, bool),
++    ) -> Result<Arrays, Error> {
++        // SAFETY: caller's contract (`nullDescriptor` is enabled for direct tests).
++        unsafe { Self::new_with_null(device, counters, (seconds, buffers), None) }
++    }
++
++    /// Makes set 1 and writes every element its default, backing empty slots with cleared dummy
++    /// resources when `null_fallback` is `Some((queue_family, memory))` (`nullDescriptor` absent).
++    ///
++    /// # Safety
++    ///
++    /// `device` is live and either `nullDescriptor` is enabled or `null_fallback` supplies a live
++    /// queue family and the physical device's memory properties.
++    pub(crate) unsafe fn new_with_null(
++        device: &ash::Device,
++        counters: &Counters,
++        (seconds, buffers): (bool, bool),
++        null_fallback: Option<(u32, &vk::PhysicalDeviceMemoryProperties)>,
+     ) -> Result<Arrays, Error> {
+         let mut made = Made::default();
+         // SAFETY: the caller's contract; what was made is destroyed where a later step fails.
+-        let arrays = unsafe { made.make(device, counters, (seconds, buffers)) };
++        let arrays = unsafe { made.make(device, counters, (seconds, buffers), null_fallback) };
+         if arrays.is_err() {
+             // SAFETY: nothing else holds what was made.
+             unsafe { made.destroy(device, counters) };
+@@ -354,6 +416,30 @@ impl Arrays {
+         arrays
+     }
+ 
++    fn sampled_or_null(&self, view: vk::ImageView) -> vk::ImageView {
++        if view == vk::ImageView::null() {
++            self.null.sampled
++        } else {
++            view
++        }
++    }
++
++    fn storage_or_null(&self, view: vk::ImageView) -> vk::ImageView {
++        if view == vk::ImageView::null() {
++            self.null.storage
++        } else {
++            view
++        }
++    }
++
++    fn texels_or_null(&self, view: vk::BufferView) -> vk::BufferView {
++        if view == vk::BufferView::null() {
++            self.null.texels
++        } else {
++            view
++        }
++    }
++
+     /// Set 1, which each command buffer binds once, before its first pipeline.
+     pub(crate) fn set(&self) -> vk::DescriptorSet {
+         self.set
+@@ -501,7 +587,10 @@ impl Arrays {
+     /// The grants' lock is held by a placement or a vacating of the index, and each view is live
+     /// and of the device whenever work uses it.
+     unsafe fn write_texels(&self, device: &ash::Device, index: u32, views: [vk::BufferView; 2]) {
+-        let (uniform, storage) = ([views[0]], [views[1]]);
++        let (uniform, storage) = (
++            [self.texels_or_null(views[0])],
++            [self.texels_or_null(views[1])],
++        );
+         let writes = [
+             texel_write(
+                 self.set,
+@@ -593,15 +682,15 @@ impl Arrays {
+         second: Option<(vk::ImageView, vk::ImageLayout)>,
+     ) {
+         let (view, layout) = sampled.unwrap_or((
+-            vk::ImageView::null(),
++            self.null.sampled,
+             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+         ));
+         let sampled = [vk::DescriptorImageInfo::default()
+-            .image_view(view)
++            .image_view(self.sampled_or_null(view))
+             .image_layout(layout)];
+         let count = 1 + usize::from(storage.is_some());
+         let storage = [vk::DescriptorImageInfo::default()
+-            .image_view(storage.unwrap_or_default())
++            .image_view(self.storage_or_null(storage.unwrap_or_default()))
+             .image_layout(vk::ImageLayout::GENERAL)];
+         if let Some(second) = second {
+             // SAFETY: the caller's contract.
+@@ -642,7 +731,8 @@ impl Arrays {
+         (view, layout): (vk::ImageView, vk::ImageLayout),
+     ) {
+         let second = [vk::DescriptorImageInfo::default()
+-            .image_view(view)
++            .image_view(self.sampled_or_null(view))
++            .image_layout(layout)];
+             .image_layout(layout)];
+         let write = write(
+             self.set,
+@@ -879,7 +969,7 @@ impl Arrays {
+         let infos: Vec<vk::DescriptorImageInfo> = (views.iter())
+             .map(|&view| {
+                 vk::DescriptorImageInfo::default()
+-                    .image_view(view)
++                    .image_view(self.storage_or_null(view))
+                     .image_layout(vk::ImageLayout::GENERAL)
+             })
+             .collect();
+@@ -961,6 +1051,7 @@ impl Arrays {
+             pool: Some(self.pool),
+             plain: Some(self.plain),
+             compare: Some(self.compare),
++            null: self.null,
+         };
+         // SAFETY: the caller's contract.
+         unsafe { made.destroy(device, counters) };
+@@ -975,17 +1066,19 @@ struct Made {
+     pool: Option<vk::DescriptorPool>,
+     plain: Option<vk::Sampler>,
+     compare: Option<vk::Sampler>,
++    null: NullDescriptors,
+ }
+ 
+ impl Made {
+     /// # Safety
+     ///
+-    /// As [`Arrays::new`].
++    /// As [`Arrays::new_with_null`].
+     unsafe fn make(
+         &mut self,
+         device: &ash::Device,
+         counters: &Counters,
+         (seconds, buffers): (bool, bool),
++        null_fallback: Option<(u32, &vk::PhysicalDeviceMemoryProperties)>,
+     ) -> Result<Arrays, Error> {
+         let sampled = sampled_images(seconds);
+         let bindings = buffer_bindings();
+@@ -1068,8 +1161,13 @@ impl Made {
+         self.plain = Some(plain);
+         let compare = default(true)?;
+         self.compare = Some(compare);
++        if let Some((queue_family, memory)) = null_fallback {
++            // SAFETY: device is live, queue_family matches Device::open, and self.null is freed on error.
++            unsafe { self.make_null_descriptors(device, queue_family, memory)? };
++        }
++        let null = self.null;
+         // SAFETY: the set is the device's and no command buffer uses it yet.
+-        unsafe { fill(device, set, sampled, plain, compare) };
++        unsafe { fill(device, set, sampled, plain, compare, null) };
+         Ok(Arrays {
+             first,
+             layout,
+@@ -1078,6 +1176,7 @@ impl Made {
+             plain,
+             compare,
+             seconds,
++            null,
+             grants: Mutex::new(Grants::new()),
+             samplers: Mutex::new(
+                 vec![[plain, compare, plain]; SAMPLER_ELEMENTS as usize].into_boxed_slice(),
+@@ -1085,12 +1184,239 @@ impl Made {
+         })
+     }
+ 
++    unsafe fn make_null_descriptors(
++        &mut self,
++        device: &ash::Device,
++        queue_family: u32,
++        memory: &vk::PhysicalDeviceMemoryProperties,
++    ) -> Result<(), Error> {
++        let pick_memory = |req: vk::MemoryRequirements| -> Result<u32, Error> {
++            let preferred = vk::MemoryPropertyFlags::DEVICE_LOCAL;
++            let find = |need: vk::MemoryPropertyFlags| {
++                (0..memory.memory_type_count).find(|&i| {
++                    (req.memory_type_bits & (1u32 << i)) != 0
++                        && memory.memory_types[i as usize].property_flags.contains(need)
++                })
++            };
++            find(preferred)
++                .or_else(|| find(vk::MemoryPropertyFlags::empty()))
++                .ok_or(Error::Vulkan {
++                    call: "vkAllocateMemory",
++                    result: vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
++                })
++        };
++        let alloc = |req: vk::MemoryRequirements| -> Result<vk::DeviceMemory, Error> {
++            let idx = pick_memory(req)?;
++            let info = vk::MemoryAllocateInfo::default()
++                .allocation_size(req.size)
++                .memory_type_index(idx);
++            // SAFETY: device is live and index satisfies req.memory_type_bits.
++            unsafe { device.allocate_memory(&info, None) }
++                .map_err(Error::vulkan("vkAllocateMemory"))
++        };
++        let make_image = |usage: vk::ImageUsageFlags| -> Result<vk::Image, Error> {
++            let info = vk::ImageCreateInfo::default()
++                .image_type(vk::ImageType::TYPE_2D)
++                .format(vk::Format::R8G8B8A8_UNORM)
++                .extent(vk::Extent3D {
++                    width: 1,
++                    height: 1,
++                    depth: 1,
++                })
++                .mip_levels(1)
++                .array_layers(1)
++                .samples(vk::SampleCountFlags::TYPE_1)
++                .tiling(vk::ImageTiling::OPTIMAL)
++                .usage(usage)
++                .sharing_mode(vk::SharingMode::EXCLUSIVE)
++                .initial_layout(vk::ImageLayout::UNDEFINED);
++            unsafe { device.create_image(&info, None) }.map_err(Error::vulkan("vkCreateImage"))
++        };
++        let subresource_range = vk::ImageSubresourceRange {
++            aspect_mask: vk::ImageAspectFlags::COLOR,
++            base_mip_level: 0,
++            level_count: 1,
++            base_array_layer: 0,
++            layer_count: 1,
++        };
++        let make_image_view = |image: vk::Image| -> Result<vk::ImageView, Error> {
++            let info = vk::ImageViewCreateInfo::default()
++                .image(image)
++                .view_type(vk::ImageViewType::TYPE_2D)
++                .format(vk::Format::R8G8B8A8_UNORM)
++                .subresource_range(subresource_range);
++            unsafe { device.create_image_view(&info, None) }
++                .map_err(Error::vulkan("vkCreateImageView"))
++        };
++
++        let sampled_image =
++            make_image(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST)?;
++        self.null.sampled_image = sampled_image;
++        let sampled_mem = alloc(unsafe { device.get_image_memory_requirements(sampled_image) })?;
++        self.null.memories[0] = sampled_mem;
++        unsafe { device.bind_image_memory(sampled_image, sampled_mem, 0) }
++            .map_err(Error::vulkan("vkBindImageMemory"))?;
++        self.null.sampled = make_image_view(sampled_image)?;
++
++        let storage_image =
++            make_image(vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_DST)?;
++        self.null.storage_image = storage_image;
++        let storage_mem = alloc(unsafe { device.get_image_memory_requirements(storage_image) })?;
++        self.null.memories[1] = storage_mem;
++        unsafe { device.bind_image_memory(storage_image, storage_mem, 0) }
++            .map_err(Error::vulkan("vkBindImageMemory"))?;
++        self.null.storage = make_image_view(storage_image)?;
++
++        let buf_info = vk::BufferCreateInfo::default()
++            .size(64)
++            .usage(
++                vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER
++                    | vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER
++                    | vk::BufferUsageFlags::TRANSFER_DST,
++            )
++            .sharing_mode(vk::SharingMode::EXCLUSIVE);
++        let texel_buffer = unsafe { device.create_buffer(&buf_info, None) }
++            .map_err(Error::vulkan("vkCreateBuffer"))?;
++        self.null.texel_buffer = texel_buffer;
++        let texel_mem = alloc(unsafe { device.get_buffer_memory_requirements(texel_buffer) })?;
++        self.null.memories[2] = texel_mem;
++        unsafe { device.bind_buffer_memory(texel_buffer, texel_mem, 0) }
++            .map_err(Error::vulkan("vkBindBufferMemory"))?;
++        let view_info = vk::BufferViewCreateInfo::default()
++            .buffer(texel_buffer)
++            .format(vk::Format::R8G8B8A8_UNORM)
++            .offset(0)
++            .range(64);
++        self.null.texels = unsafe { device.create_buffer_view(&view_info, None) }
++            .map_err(Error::vulkan("vkCreateBufferView"))?;
++
++        let pool_info = vk::CommandPoolCreateInfo::default()
++            .flags(vk::CommandPoolCreateFlags::TRANSIENT)
++            .queue_family_index(queue_family);
++        let pool = unsafe { device.create_command_pool(&pool_info, None) }
++            .map_err(Error::vulkan("vkCreateCommandPool"))?;
++        let result = unsafe {
++            let alloc_info = vk::CommandBufferAllocateInfo::default()
++                .command_pool(pool)
++                .level(vk::CommandBufferLevel::PRIMARY)
++                .command_buffer_count(1);
++            let cmd = device
++                .allocate_command_buffers(&alloc_info)
++                .map_err(Error::vulkan("vkAllocateCommandBuffers"))?[0];
++            device
++                .begin_command_buffer(
++                    cmd,
++                    &vk::CommandBufferBeginInfo::default()
++                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
++                )
++                .map_err(Error::vulkan("vkBeginCommandBuffer"))?;
++            let pre = [sampled_image, storage_image].map(|image| {
++                vk::ImageMemoryBarrier::default()
++                    .src_access_mask(vk::AccessFlags::empty())
++                    .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
++                    .old_layout(vk::ImageLayout::UNDEFINED)
++                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
++                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
++                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
++                    .image(image)
++                    .subresource_range(subresource_range)
++            });
++            device.cmd_pipeline_barrier(
++                cmd,
++                vk::PipelineStageFlags::TOP_OF_PIPE,
++                vk::PipelineStageFlags::TRANSFER,
++                vk::DependencyFlags::empty(),
++                &[],
++                &[],
++                &pre,
++            );
++            let zero = vk::ClearColorValue::default();
++            device.cmd_clear_color_image(
++                cmd,
++                sampled_image,
++                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
++                &zero,
++                &[subresource_range],
++            );
++            device.cmd_clear_color_image(
++                cmd,
++                storage_image,
++                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
++                &zero,
++                &[subresource_range],
++            );
++            device.cmd_fill_buffer(cmd, texel_buffer, 0, 64, 0);
++            let post_img = [
++                (
++                    sampled_image,
++                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
++                    vk::AccessFlags::SHADER_READ,
++                ),
++                (
++                    storage_image,
++                    vk::ImageLayout::GENERAL,
++                    vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
++                ),
++            ]
++            .map(|(image, new_layout, dst_access)| {
++                vk::ImageMemoryBarrier::default()
++                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
++                    .dst_access_mask(dst_access)
++                    .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
++                    .new_layout(new_layout)
++                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
++                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
++                    .image(image)
++                    .subresource_range(subresource_range)
++            });
++            let post_buf = [vk::BufferMemoryBarrier::default()
++                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
++                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)
++                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
++                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
++                .buffer(texel_buffer)
++                .offset(0)
++                .size(64)];
++            device.cmd_pipeline_barrier(
++                cmd,
++                vk::PipelineStageFlags::TRANSFER,
++                vk::PipelineStageFlags::ALL_COMMANDS,
++                vk::DependencyFlags::empty(),
++                &[],
++                &post_buf,
++                &post_img,
++            );
++            device
++                .end_command_buffer(cmd)
++                .map_err(Error::vulkan("vkEndCommandBuffer"))?;
++            let fence = device
++                .create_fence(&vk::FenceCreateInfo::default(), None)
++                .map_err(Error::vulkan("vkCreateFence"))?;
++            let queue = device.get_device_queue(queue_family, 0);
++            let cmds = [cmd];
++            let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
++            let wait = (|| -> Result<(), Error> {
++                device
++                    .queue_submit(queue, &submit, fence)
++                    .map_err(Error::vulkan("vkQueueSubmit"))?;
++                device
++                    .wait_for_fences(&[fence], true, u64::MAX)
++                    .map_err(Error::vulkan("vkWaitForFences"))
++            })();
++            device.destroy_fence(fence, None);
++            wait
++        };
++        unsafe { device.destroy_command_pool(pool, None) };
++        result
++    }
++
+     /// # Safety
+     ///
+     /// The device is idle, and nothing made from these objects is used again.
+     unsafe fn destroy(&self, device: &ash::Device, counters: &Counters) {
+         // SAFETY: the caller's contract; destroying the pool frees its set.
+         unsafe {
++            self.null.destroy(device);
+             for sampler in [self.plain, self.compare].into_iter().flatten() {
+                 device.destroy_sampler(sampler, None);
+                 counters.fall(Gauge::DeviceSamplers);
+@@ -1206,21 +1532,25 @@ unsafe fn fill(
+     sampled: u32,
+     plain: vk::Sampler,
+     compare: vk::Sampler,
++    null: NullDescriptors,
+ ) {
+     let sampled = vec![
+         vk::DescriptorImageInfo::default()
++            .image_view(null.sampled)
+             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+         sampled as usize
+     ];
+     let storage = vec![
+-        vk::DescriptorImageInfo::default().image_layout(vk::ImageLayout::GENERAL);
++        vk::DescriptorImageInfo::default()
++            .image_view(null.storage)
++            .image_layout(vk::ImageLayout::GENERAL);
+         (TEXTURES + LEVEL_ELEMENTS) as usize
+     ];
+     let samplers = |sampler| {
+         vec![vk::DescriptorImageInfo::default().sampler(sampler); SAMPLER_ELEMENTS as usize]
+     };
+     let (plains, compares) = (samplers(plain), samplers(compare));
+-    let texels = vec![vk::BufferView::null(); TEXTURES as usize];
++    let texels = vec![null.texels; TEXTURES as usize];
+     let writes = [
+         write(
+             set,
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 5269950..742bef9 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -678,11 +678,15 @@ impl Device {
+             .features(core)
+             .push_next(&mut vulkan11)
+             .push_next(&mut vulkan12)
+-            .push_next(&mut vulkan13)
+-            .push_next(&mut robustness2)
+-            .push_next(&mut line_rasterization);
++            .push_next(&mut vulkan13);
+         // An optional extension's structure goes in only where the extension is enabled.
+         let enabled = |name: &std::ffi::CStr| capabilities.extensions.contains(&name);
++        if enabled(ash::ext::robustness2::NAME) {
++            features = features.push_next(&mut robustness2);
++        }
++        if enabled(ash::ext::line_rasterization::NAME) {
++            features = features.push_next(&mut line_rasterization);
++        }
+         if enabled(ash::khr::shader_maximal_reconvergence::NAME) {
+             features = features.push_next(&mut maximal_reconvergence);
+         }
+@@ -1632,9 +1636,16 @@ unsafe fn objects(
+         unsafe { floor::memory_types(device, capabilities) }.map_err(Error::BelowFloor)?;
+     // SAFETY: the device is live.
+     let made = unsafe { Done::new(device) }.and_then(|mut done| {
++        let null_fallback = (capabilities.features.robustness2.null_descriptor != vk::TRUE)
++            .then_some((capabilities.queue_family, &capabilities.memory));
+         // SAFETY: the device is live, with the floor's features.
+         let arrays = match unsafe {
+-            Arrays::new(device, counters, (capabilities.attachment_reads, buffers))
++            Arrays::new_with_null(
++                device,
++                counters,
++                (capabilities.attachment_reads, buffers),
++                null_fallback,
++            )
+         } {
+             Ok(arrays) => arrays,
+             Err(error) => {

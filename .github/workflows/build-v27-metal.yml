@@ -104,13 +104,13 @@ jobs:
             echo "$LLVM_PREFIX/bin" >> "$GITHUB_PATH"
             "$LLVM_PREFIX/bin/llvm-as" --version
           else
-            # Homebrew dropped macOS x86_64 bottles for llvm/shaderc; use official prebuilt LLVM binary (contains llvm-as/llvm-ar/llvm-nm).
-            LLVM_DIR="$RUNNER_TEMP/llvm-19.1.7"
-            mkdir -p "$LLVM_DIR"
-            curl -fL --retry 3 -o "$RUNNER_TEMP/llvm.tar.xz" \
-              "https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/LLVM-19.1.7-macOS-X64.tar.xz"
-            tar -xJf "$RUNNER_TEMP/llvm.tar.xz" -C "$LLVM_DIR" --strip-components=1
-            rm -f "$RUNNER_TEMP/llvm.tar.xz"
+            # Homebrew dropped macOS x86_64 bottles for llvm/shaderc; install LLVM 23 prebuilt via conda-forge (micromamba) in ~20s.
+            MM="$RUNNER_TEMP/micromamba"
+            curl -fL --retry 3 -o "$MM" \
+              "https://github.com/mamba-org/micromamba-releases/releases/latest/download/micromamba-osx-64"
+            chmod +x "$MM"
+            LLVM_DIR="$RUNNER_TEMP/llvm-23"
+            "$MM" create -y -r "$RUNNER_TEMP/mamba" -p "$LLVM_DIR" -c conda-forge llvm-tools=23.1.7
             echo "$LLVM_DIR/bin" >> "$GITHUB_PATH"
             "$LLVM_DIR/bin/llvm-as" --version
           fi

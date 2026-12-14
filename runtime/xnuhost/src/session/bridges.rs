@@ -682,8 +682,14 @@ fn audio_latency_arg(config: &mut Config, audio: &dyn AudioBackend) {
 /// The guest codec archive (kernel/patches/oneios-hosted/codec) publishes iOS's paravirtualized VideoToolbox driver
 /// with this boot argument (DroidVMVTParavirt.cpp); droidvm-media (default on) brings up the transport.
 fn encoder_boot_argument(config: &mut Config) {
-    if !config.boot_args.contains("droidvm-vt-paravirt=") {
-        let _ = add_boot_arg(&mut config.boot_args, "droidvm-vt-paravirt=1");
+    if !config.boot_args.contains("droidvm-vt-paravirt=")
+        && add_boot_arg(&mut config.boot_args, "droidvm-vt-paravirt=1").is_err()
+    {
+        loge!(
+            "encoder: no room in boot-args ({}/{} bytes) for droidvm-vt-paravirt=1",
+            config.boot_args.len(),
+            cfg::BOOT_ARGS_SIZE - 1
+        );
     }
 }
 

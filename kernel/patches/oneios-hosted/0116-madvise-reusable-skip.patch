@@ -16,7 +16,7 @@
 diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
 --- a/osfmk/vm/vm_map.c
 +++ b/osfmk/vm/vm_map.c
-@@ -14634,6 +14634,52 @@ vm_behavior_set_zero_wired_pages_preflight(
+@@ -14634,6 +14634,57 @@ vm_behavior_set_zero_wired_pages_preflight(
  	return KERN_SUCCESS;
  }
  
@@ -32,6 +32,7 @@ diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
 +hosted_madv_should_skip(vm_map_t map, vm_map_size_t bytes, bool reusable)
 +{
 +	extern uint32_t memorystatus_available_pages;
++	extern uint64_t max_mem;
 +
 +	if (hosted_madv_reusable_skip == 0) {
 +		return false;
@@ -42,7 +43,11 @@ diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
 +	if (bytes == 0 || bytes > (4ULL << 20)) {
 +		return false;
 +	}
-+	if (memorystatus_available_pages < ((1024ULL << 20) >> PAGE_SHIFT)) {
++	uint64_t min_avail_bytes = max_mem / 8;
++	if (min_avail_bytes > (1024ULL << 20)) {
++		min_avail_bytes = (1024ULL << 20);
++	}
++	if (memorystatus_available_pages < (min_avail_bytes >> PAGE_SHIFT)) {
 +		return false;
 +	}
 +	ledger_amount_t limit = 0, bal = 0;

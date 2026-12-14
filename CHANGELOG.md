@@ -7,6 +7,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Changed
+- **`metal2vulkan-rt` CI + `vivo-v27` 6+2 MT6886 profile (`.github/workflows/build-v27-metal.yml`, `runtime/bridges/hw/host_device.rs`, `runtime/xnuhost/src/{config,session/bridges}.rs`):**
+  - Switched `build-v27-metal.yml` from legacy `--no-metal-rt` to `metal2vulkan-rt` (`out/metal-rt/root`), added `build guest metal-rt source` + `python3 tools/v27/patch-mali-metal-floor.py` in stage, and added `.github/workflows/build-v27-metal.yml` to the `metal-cache` key.
+  - Updated `vivo-v27` host defaults in `host_device.rs` (`ram-session-reserve=512M`, `task-trim-idle=60`, `thermal-cap-uclamp-max=576`, `thermal-cap-dwell-ms=120000`, `ONEIOS_CPU_PIN_CORE_CTL=1`, stock `0x188` P-mask, and `boot-args-add` with `oneios-reusable-keep=1`, `oneios-fault-around=8`, `oneios-malloc-reclaim`, `oneios-icons-generation=8`, `oneios-gpu-role=1`, `oneios-airfair-deadline=1`) while omitting unverified `width`/`height`/`scale`.
+  - Logged `loge!` if `droidvm-vt-paravirt=1` runs out of `boot-args` room in `bridges.rs` and warned when `boot_args.len() > BOOT_ARGS_SIZE - 192` in `config.rs`.
 - **Faster Mali Metal CI & ICD-only fast repack (`.github/workflows/build-v27-metal.yml`):**
   - Added `actions/cache@v4` for `oneios-tool`, `~/.cargo/{registry,git}`, and the prebuilt `NativeAdrenoMetal.bundle` + `out/userland/camera` (`metal-cache`), plus a `force_full_metal` boolean dispatch input (`default: false`).
   - On `metal-cache` hits (`!force_full_metal`), skips `brew install llvm ...`, `rustup`, `UniXNU`/unused reference clones, and Metal/Camera rebuilds; rebuilds `libvulkan_virtio.dylib` (`mesa-droidvm`), injects it as `libvulkan_freedreno.dylib`, and repacks `vivo-v27-combined.gpuaddon` + `.cdhashes` via `oneios-tool ios addon`.
@@ -21,6 +25,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - Host `MemAvailable` still dipped to `297 MiB` around `270s`, triggering `unlocked by the valve` and `+211,666` swap-ins / `+614,891` swap-outs (`zram0` swap used `2461 -> 4008 MiB`); testing `--mem 2048` next is recommended.
 
 ### Fixed
+- **Venus FD/shadow-sync churn & `0116` 2 GiB guest threshold (`runtime/xnuhost/tools/oneios_venus.rs`, `tools/v27/build-venus-lib.sh`, `kernel/patches/oneios-hosted/0116-madvise-reusable-skip.patch`):**
+  - Raised `RLIMIT_NOFILE` up to `rlim_max.min(32768)`, ignored `SIGPIPE`, and set best-effort `/proc/self/oom_score_adj = -900` in `oneios_venus::serve()`.
+  - Reused `bo->base_fd` (cutting BO FDs from 3 to 1), filtered shadow sync to `HOST_VISIBLE`/external BOs, replaced full-VRAM `last_ptr` heap copies with 4 KiB `page_hashes`, and deduped per-device `submit_gen` syncs in `build-venus-lib.sh`.
+  - Scaled `0116-madvise-reusable-skip.patch` `memorystatus_available_pages` floor to `MIN(1024 MiB, max_mem / 8)` (`256 MiB` on `2048M` guests).
 - **Mali-G610 32-bit float color-attachment blend fallback (`userland/metal/rt/bridge/src/abi/{device,shader}.rs`):** Exposed `format_has()` as `pub(crate)` and cleared `a.blending_enabled` when `R32Float`/`RG32Float`/`RGBA32Float` lacks `COLOR_ATTACHMENT_BLEND`, fixing the `backboardd` `VK_FORMAT_R32_SFLOAT` render-pipeline abort while keeping `abi::stored()` unchanged.
 - **Venus shmem cache refcount-0 UAF / `backboardd` crash (`tools/v27/vn_renderer_darwin.c`):** Reset `cached->refcount = VN_REFCOUNT_INIT(1)` on `vn_renderer_shmem_cache_get()` hits in `dw_shmem_create()` (matching Mesa's `virtgpu_shmem_create` / `vtest_shmem_create`), fixing `backboardd` `SIGSEGV far=0x8` in `vn_renderer_shmem_cache_get` (`list_del`) and `SIGABRT` `vn_ring_submit abort on fatal` that caused `launchd` recovery reboot after 3 `backboardd` crashes on the `--ram 2048M` live run.
 - **Guest-RAM BO creation barrier & Venus feedback/shadow-sync fix (`tools/v27/vn_renderer_darwin.c`, `tools/v27/build-venus-icd.sh`, `tools/v27/build-venus-lib.sh`):**

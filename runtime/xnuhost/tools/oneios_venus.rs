@@ -387,6 +387,25 @@ fn serve() -> Result<(), String> {
         .ok_or("ONEIOS_VENUS_NOTIFY_FD unset")?;
     NOTIFY_FD.store(notify_fd, Ordering::Release);
 
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+        let mut rlim: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) == 0 {
+            let want = rlim.rlim_max.min(32768);
+            if rlim.rlim_cur < want {
+                rlim.rlim_cur = want;
+                if libc::setrlimit(libc::RLIMIT_NOFILE, &rlim) != 0 {
+                    eprintln!("oneios-venus: setrlimit(RLIMIT_NOFILE, {want}) failed: {}", std::io::Error::last_os_error());
+                }
+            }
+        } else {
+            eprintln!("oneios-venus: getrlimit(RLIMIT_NOFILE) failed: {}", std::io::Error::last_os_error());
+        }
+    }
+    if let Err(e) = std::fs::write("/proc/self/oom_score_adj", b"-900\n") {
+        eprintln!("oneios-venus: warning: oom_score_adj -900 denied: {e}");
+    }
+
     if std::env::var_os("ANDROID_EMU_VK_LOADER_PATH").is_none() {
         // SAFETY: single-threaded startup, before vkr_renderer_init spawns its threads.
         unsafe { std::env::set_var("ANDROID_EMU_VK_LOADER_PATH", "/system/lib64/libvulkan.so") };

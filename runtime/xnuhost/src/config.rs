@@ -2114,6 +2114,14 @@ impl Config {
                 BOOT_ARGS_SIZE - 1
             )));
         }
+        if self.boot_args.len() > BOOT_ARGS_SIZE - 192 {
+            self.conf_warnings.push(format!(
+                "boot-args is {} bytes ({} left before {} limit; runtime appends may overflow)",
+                self.boot_args.len(),
+                (BOOT_ARGS_SIZE - 1).saturating_sub(self.boot_args.len()),
+                BOOT_ARGS_SIZE - 1
+            ));
+        }
         self.keystore_boot_arg()?;
         // Xiaomi Mi A3 (Adreno 610 / a6xx_gen1_low) lacks hardware multiview (`has_hw_multiview = false`), so Turnip
         // caps Vulkan apiVersion to 1.0 unless TU_DEBUG includes `noconform`, which NativeAdrenoMetalPlugin reads from

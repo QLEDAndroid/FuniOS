@@ -54,7 +54,7 @@ jobs:
           path: |
             out/v27-metal/NativeAdrenoMetal.bundle
             out/userland/camera
-          key: ${{ runner.os }}-${{ runner.arch }}-v27-metal-cam-${{ steps.cache-key.outputs.target }}-${{ hashFiles('scripts/setup/get-references.sh', 'userland/metal/**', 'userland/camera/**', 'tools/v27/patch-mali-metal-floor.py', 'tools/oneios-tool/crates/oneios-ios/src/metal.rs') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-v27-metal-cam-${{ steps.cache-key.outputs.target }}-${{ hashFiles('scripts/setup/get-references.sh', 'userland/metal/**', 'userland/camera/**', 'tools/v27/patch-mali-metal-floor.py', 'tools/oneios-tool/crates/oneios-ios/src/metal.rs', '.github/workflows/build-v27-metal.yml') }}
 
       - name: Cache Cargo registry and git
         if: steps.tool-cache.outputs.cache-hit != 'true' || steps.metal-cache.outputs.cache-hit != 'true' || inputs.force_full_metal
@@ -165,25 +165,27 @@ jobs:
           TOOL=tools/oneios-tool/target/release/oneios-tool
           chmod +x "$TOOL"
           BUILD_ID="${ONEIOS_METAL_TARGET##* }"
-          "$TOOL" build guest metal --no-metal-rt --build "$BUILD_ID" --out out/v27-metal --component stage
+          "$TOOL" build guest metal --build "$BUILD_ID" --out out/v27-metal --component stage
+          "$TOOL" build guest metal-rt source
+          python3 tools/v27/patch-mali-metal-floor.py
 
           ICD=$(find out/v27-venus -name 'libvulkan_virtio.dylib' -print -quit)
           [ -s "$ICD" ] || { echo "::error::libvulkan_virtio.dylib not found"; exit 1; }
           echo "Using Venus ICD: $ICD"
 
           # Place Venus ICD where build-adreno-metal-plugin.py expects Turnip's dylib
-          DEST_DIR=out/metal/root/build/mesa-tu-ios27/src/freedreno/vulkan
+          DEST_DIR=out/metal-rt/root/build/mesa-tu-ios27/src/freedreno/vulkan
           mkdir -p "$DEST_DIR"
           cp -f "$ICD" "$DEST_DIR/libvulkan_freedreno.dylib"
           install_name_tool -id "@loader_path/libvulkan_freedreno.dylib" "$DEST_DIR/libvulkan_freedreno.dylib"
           codesign -f -s - "$DEST_DIR/libvulkan_freedreno.dylib"
 
           # Write pipeline cache build ID from Venus ICD sha256
-          shasum -a 256 "$DEST_DIR/libvulkan_freedreno.dylib" | awk '{print substr($1,1,16)}' > out/metal/root/build/mesa-tu-ios27/oneios-tu-build-id.txt
-          cat out/metal/root/build/mesa-tu-ios27/oneios-tu-build-id.txt
+          shasum -a 256 "$DEST_DIR/libvulkan_freedreno.dylib" | awk '{print substr($1,1,16)}' > out/metal-rt/root/build/mesa-tu-ios27/oneios-tu-build-id.txt
+          cat out/metal-rt/root/build/mesa-tu-ios27/oneios-tu-build-id.txt
 
           # Also inspect expected ICD path in build-adreno-metal-plugin.py for logs
-          grep -n "libvulkan_freedreno" out/metal/root/scripts/build-adreno-metal-plugin.py || true
+          grep -n "libvulkan_freedreno" out/metal-rt/root/scripts/build-adreno-metal-plugin.py || true
 
       - name: Build metal2vulkan-rt + NativeAdrenoMetal.bundle + gpuaddon
         if: steps.metal-cache.outputs.cache-hit != 'true' || inputs.force_full_metal
@@ -195,7 +197,7 @@ jobs:
           TOOL=tools/oneios-tool/target/release/oneios-tool
           chmod +x "$TOOL"
           BUILD_ID="${ONEIOS_METAL_TARGET##* }"
-          "$TOOL" build guest metal --no-metal-rt --build "$BUILD_ID" --out out/v27-metal --component plugin,finish,addon 2>&1 | tee out/v27-metal-build.log
+          "$TOOL" build guest metal --build "$BUILD_ID" --out out/v27-metal --component plugin,finish,addon 2>&1 | tee out/v27-metal-build.log
 
       - name: Build Camera + Combined Mali Metal & Camera gpuaddon
         if: steps.metal-cache.outputs.cache-hit != 'true' || inputs.force_full_metal

@@ -1,6 +1,6 @@
 # Vivo V27 5G (`V2231`) — iOS 27.0.1 (`24A446`) Project Handoff
 
-**Last updated:** `2026-12-14` (Mali-G610 32-bit float `COLOR_ATTACHMENT_BLEND` fallback in `userland/metal/rt/bridge/src/abi/{device,shader}.rs`)  
+**Last updated:** `2026-12-14` (`metal2vulkan-rt` CI + `oneios-venus` FD/shadow-sync hardening + `vivo-v27` 6+2 MT6886 profile + `0116` `max_mem/8` scaling)  
 **Latest Checkpoint:** Live `--ram 2048M` boot of `2ac7ed9` kept host `MemAvailable >= 310 MiB` with zero OOM/RAM valve unlocks, delivered physical touch (`112` HID reports, `0` dropped), scanned `273/273` `ahb` frames, played `117840` audio frames (`device 3`), and attached `2` cameras (`H9ISP`), but hit `launchd` recovery reboot after 3 `backboardd` crashes (`SIGSEGV far=0x8` in `vn_renderer_shmem_cache_get` `list_del` + `SIGABRT` `vn_ring_submit abort on fatal`). Root cause: `dw_shmem_create()` in `tools/v27/vn_renderer_darwin.c` returned cached shmem without resetting `cached->refcount = VN_REFCOUNT_INIT(1)`, causing UAF/list corruption; patched and rebuilt via `build-v27-metal.yml` (which also seeds `oneios-tool` + `metal-cache`).  
 **Related:** [Status](vivo-v27.md) · [Architecture Audit](vivo-v27-audit.md) · [Changelog](../CHANGELOG.md)
 
@@ -79,6 +79,7 @@ $log | Select-String "vkQueueSubmit|vkWaitSemaphores|vkWaitForFences|vkGetSemaph
 
 ## 5. Immediate Next Steps & Stage C Roadmap
 
-1. **Test `--mem 2048` & Lock Screen -> Home Screen transition:** Check `host MemAvailable > 300 MiB` without `zram0` unlock/thrash, inspect why Lock Screen `6:44` clock rendered dim while `Sun Dec 13`/icons/status bar rendered crisp white (`MercuryPosterExtension` / `tiann/iDroid@948f5bd` patches `0022`/`0028`/`0034` / `boot-gpu.sh` flags), and verify touch swipe to Home Screen.
+1. **Deploy & test CI perf/stability batch (`build-v27.yml` + `build-v27-metal.yml`):** `0116` `MIN(1024 MiB, max_mem / 8)` guest threshold, `oneios-venus` hardening (`RLIMIT_NOFILE`, `SIGPIPE`, `oom_score_adj=-900`) + 1-FD BOs + `HOST_VISIBLE`/external shadow sync + 4 KiB `page_hashes` + `submit_gen` dedup, `metal2vulkan-rt` + `patch-mali-metal-floor.py`, and `vivo-v27` 6+2 `MT6886` host defaults (`ram-session-reserve=512M`, `task-trim-idle=60`, `thermal-cap-uclamp-max=576`, `ONEIOS_CPU_PIN_CORE_CTL=1`, stock `0x188`) + `boot-args` headroom warning.
+2. **Test `--mem 2048` & Lock Screen -> Home Screen transition:** Check `host MemAvailable > 300 MiB` without `zram0` unlock/thrash, inspect why Lock Screen `6:44` clock rendered dim while `Sun Dec 13`/icons/status bar rendered crisp white (`MercuryPosterExtension` / `tiann/iDroid@948f5bd` patches `0022`/`0028`/`0034` / `boot-gpu.sh` flags), and verify touch swipe to Home Screen.
 2. **Stage B Audio & Camera:** Debug silent speaker (`oneios-audio` / `AAudio` routing) and black Camera viewfinder (`cameracaptured` / `H9ISP.mediacapture` / `oneios-camera`).
 3. **Stage C Wishlist:** RAM tuning (`7422 MiB` host, `2048–2560 MiB` guest) + safe Android trim, Dynamic Island + `Vivo V27 5G` identity, Vivo FlashCharge wattage bridge, Android ↔ iOS shared storage, App Store sign-in + download/install (`tools/sapd` + `denialofgravity/ios-redfin` `libmescal.m` / `sapd-wrap` / fresh-vnode re-sign), and toggleable rootless Jailbreak (`jb=0/1`) + Manager APK.

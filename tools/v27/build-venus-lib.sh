@@ -384,19 +384,61 @@ struct oneios_dma_bo {
    int base_fd;
    uint64_t size;
    struct vkr_device *dev;
-   int dma_fd;
    uint8_t *dma_ptr;
    uint8_t *shadow_ptr;
-   uint8_t *last_ptr;
+   uint64_t *page_hashes;
    struct oneios_guest_seg *entries;
    uint32_t entry_count;
    uint32_t ctx_id;
    uint32_t res_id;
+   uint32_t property_flags;
    int refs;
    bool guest_alive;
+   bool is_external;
    struct list_head link;
    bool in_list;
 };
+
+static inline uint64_t
+oneios_hash_page4k(const uint8_t *p)
+{
+   const uint64_t *w = (const uint64_t *)p;
+   uint64_t h = 0xcbf29ce484222325ULL;
+   for (size_t i = 0; i < 4096 / sizeof(uint64_t); i += 4) {
+      h ^= w[i];
+      h *= 0x100000001b3ULL;
+      h ^= w[i + 1] + w[i + 2];
+      h = (h << 13) | (h >> 51);
+      h ^= w[i + 3];
+   }
+   return h;
+}
+
+#define ONEIOS_MAX_DEVS 32
+struct oneios_dev_gen {
+   struct vkr_device *dev;
+   uint64_t submit_gen;
+   uint64_t synced_gen;
+};
+static struct oneios_dev_gen oneios_dev_gens[ONEIOS_MAX_DEVS];
+
+static struct oneios_dev_gen *
+oneios_dev_gen_get_locked(struct vkr_device *dev)
+{
+   struct oneios_dev_gen *empty = NULL;
+   for (size_t i = 0; i < ONEIOS_MAX_DEVS; i++) {
+      if (oneios_dev_gens[i].dev == dev)
+         return &oneios_dev_gens[i];
+      if (!empty && !oneios_dev_gens[i].dev)
+         empty = &oneios_dev_gens[i];
+   }
+   if (empty) {
+      empty->dev = dev;
+      empty->submit_gen = 0;
+      empty->synced_gen = 0;
+   }
+   return empty;
+}
 
 static mtx_t oneios_shadow_mutex;
 static struct list_head oneios_shadow_list;
@@ -432,7 +474,7 @@ oneios_validate_segs(uint64_t need_size,
 
 static void
 oneios_copy_from_guest_segs(uint8_t *dst,
-                            uint8_t *last_dst,
+                            uint64_t *page_hashes,
                             const uint8_t *ram_base,
                             const struct oneios_guest_seg *entries,
                             uint32_t entry_count,
@@ -450,14 +492,14 @@ oneios_copy_from_guest_segs(uint8_t *dst,
       const uint8_t *src = ram_base + entries[seg].ram_off + seg_pos;
       seg_pos += 4096;
       memcpy(dst + off, src, 4096);
-      if (last_dst)
-         memcpy(last_dst + off, src, 4096);
+      if (page_hashes)
+         page_hashes[off >> 12] = oneios_hash_page4k(src);
    }
 }
 
 static void
 oneios_copy_to_guest_segs(const uint8_t *src,
-                          uint8_t *last_dst,
+                          uint64_t *page_hashes,
                           uint8_t *ram_base,
                           const struct oneios_guest_seg *entries,
                           uint32_t entry_count,
@@ -475,8 +517,8 @@ oneios_copy_to_guest_segs(const uint8_t *src,
       uint8_t *dst = ram_base + entries[seg].ram_off + seg_pos;
       seg_pos += 4096;
       memcpy(dst, src + off, 4096);
-      if (last_dst)
-         memcpy(last_dst + off, src + off, 4096);
+      if (page_hashes)
+         page_hashes[off >> 12] = oneios_hash_page4k(src + off);
    }
 }
 
@@ -489,9 +531,7 @@ oneios_dma_bo_free_locked(struct oneios_dma_bo *bo)
    }
    if (bo->dma_ptr && bo->dma_ptr != MAP_FAILED)
       munmap(bo->dma_ptr, bo->size);
-   if (bo->dma_fd >= 0)
-      close(bo->dma_fd);
-   free(bo->last_ptr);
+   free(bo->page_hashes);
    free(bo->entries);
    if (bo->shadow_ptr)
       vkr_shm_pool_free_ext(bo->shadow_ptr, bo->size);
@@ -553,7 +593,6 @@ vkr_gbm_get_fd_info_from_allocation_info(UNUSED struct vkr_physical_device *phys
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    }
    bo->base_fd = base_fd;
-   bo->dma_fd = -1;
    bo->size = size;
    bo->refs = 1;
 
@@ -575,7 +614,7 @@ oneios_guest_bo_attach_mem(uint32_t ctx_id,
                            const void *entries_ptr,
                            uint32_t entry_count)
 {
-   if (!mem || !mem->gbm_bo)
+   if (!mem || !mem->gbm_bo || !(mem->property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
       return false;
    struct oneios_dma_bo *bo = mem->gbm_bo;
    if (bo->base_fd < 0 || bo->size < blob_size)
@@ -592,45 +631,38 @@ oneios_guest_bo_attach_mem(uint32_t ctx_id,
       return false;
    memcpy(segs_copy, entries, (size_t)entry_count * sizeof(*segs_copy));
 
-   int dma_fd = os_dupfd_cloexec(bo->base_fd);
-   if (dma_fd < 0) {
-      free(segs_copy);
-      return false;
-   }
-   uint8_t *dma_ptr = mmap(NULL, bo->size, PROT_READ | PROT_WRITE, MAP_SHARED, dma_fd, 0);
+   uint8_t *dma_ptr = mmap(NULL, bo->size, PROT_READ | PROT_WRITE, MAP_SHARED, bo->base_fd, 0);
    if (dma_ptr == MAP_FAILED) {
-      close(dma_fd);
       free(segs_copy);
       return false;
    }
-   uint8_t *last_ptr = calloc(1, bo->size);
-   if (!last_ptr) {
+   uint64_t *page_hashes = calloc(bo->size >> 12, sizeof(uint64_t));
+   if (!page_hashes) {
       munmap(dma_ptr, bo->size);
-      close(dma_fd);
       free(segs_copy);
       return false;
    }
 
-   oneios_dma_buf_sync(dma_fd, ONEIOS_DMA_BUF_SYNC_START | ONEIOS_DMA_BUF_SYNC_READ);
-   oneios_copy_to_guest_segs(dma_ptr, last_ptr, ram_base, segs_copy, entry_count, bo->size);
-   oneios_dma_buf_sync(dma_fd, ONEIOS_DMA_BUF_SYNC_END | ONEIOS_DMA_BUF_SYNC_READ);
+   oneios_dma_buf_sync(bo->base_fd, ONEIOS_DMA_BUF_SYNC_START | ONEIOS_DMA_BUF_SYNC_READ);
+   oneios_copy_to_guest_segs(dma_ptr, page_hashes, ram_base, segs_copy, entry_count, bo->size);
+   oneios_dma_buf_sync(bo->base_fd, ONEIOS_DMA_BUF_SYNC_END | ONEIOS_DMA_BUF_SYNC_READ);
 
    call_once(&oneios_shadow_once, oneios_shadow_once_init);
    mtx_lock(&oneios_shadow_mutex);
    if (bo->guest_alive) {
       mtx_unlock(&oneios_shadow_mutex);
-      free(last_ptr);
+      free(page_hashes);
       munmap(dma_ptr, bo->size);
-      close(dma_fd);
       free(segs_copy);
       return false;
    }
    bo->dev = mem->device;
    bo->ctx_id = ctx_id;
    bo->res_id = res_id;
-   bo->dma_fd = dma_fd;
+   bo->property_flags = mem->property_flags;
+   bo->is_external = false;
    bo->dma_ptr = dma_ptr;
-   bo->last_ptr = last_ptr;
+   bo->page_hashes = page_hashes;
    bo->entries = segs_copy;
    bo->entry_count = entry_count;
    bo->guest_alive = true;
@@ -671,35 +703,30 @@ oneios_guest_bo_create_external(uint32_t ctx_id,
       return -1;
    }
    int import_fd = os_dupfd_cloexec(base_fd);
-   int dma_fd = os_dupfd_cloexec(base_fd);
-   if (import_fd < 0 || dma_fd < 0) {
-      if (import_fd >= 0) close(import_fd);
-      if (dma_fd >= 0) close(dma_fd);
+   if (import_fd < 0) {
       close(base_fd);
       free(segs_copy);
       return -1;
    }
-   uint8_t *dma_ptr = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, dma_fd, 0);
-   uint8_t *last_ptr = calloc(1, size);
-   if (dma_ptr == MAP_FAILED || !last_ptr) {
+   uint8_t *dma_ptr = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, base_fd, 0);
+   uint64_t *page_hashes = calloc(size >> 12, sizeof(uint64_t));
+   if (dma_ptr == MAP_FAILED || !page_hashes) {
       if (dma_ptr != MAP_FAILED) munmap(dma_ptr, size);
-      free(last_ptr);
-      close(dma_fd);
+      free(page_hashes);
       close(import_fd);
       close(base_fd);
       free(segs_copy);
       return -1;
    }
 
-   oneios_dma_buf_sync(dma_fd, ONEIOS_DMA_BUF_SYNC_START | ONEIOS_DMA_BUF_SYNC_WRITE);
-   oneios_copy_from_guest_segs(dma_ptr, last_ptr, ram_base, segs_copy, entry_count, size);
-   oneios_dma_buf_sync(dma_fd, ONEIOS_DMA_BUF_SYNC_END | ONEIOS_DMA_BUF_SYNC_WRITE);
+   oneios_dma_buf_sync(base_fd, ONEIOS_DMA_BUF_SYNC_START | ONEIOS_DMA_BUF_SYNC_WRITE);
+   oneios_copy_from_guest_segs(dma_ptr, page_hashes, ram_base, segs_copy, entry_count, size);
+   oneios_dma_buf_sync(base_fd, ONEIOS_DMA_BUF_SYNC_END | ONEIOS_DMA_BUF_SYNC_WRITE);
 
    struct oneios_dma_bo *bo = calloc(1, sizeof(*bo));
    if (!bo) {
-      free(last_ptr);
+      free(page_hashes);
       munmap(dma_ptr, size);
-      close(dma_fd);
       close(import_fd);
       close(base_fd);
       free(segs_copy);
@@ -708,13 +735,13 @@ oneios_guest_bo_create_external(uint32_t ctx_id,
    bo->base_fd = base_fd;
    bo->size = size;
    bo->dev = NULL;
-   bo->dma_fd = dma_fd;
    bo->dma_ptr = dma_ptr;
-   bo->last_ptr = last_ptr;
+   bo->page_hashes = page_hashes;
    bo->entries = segs_copy;
    bo->entry_count = entry_count;
    bo->ctx_id = ctx_id;
    bo->res_id = res_id;
+   bo->is_external = true;
    bo->refs = 1;
    bo->guest_alive = true;
 
@@ -733,13 +760,17 @@ oneios_guest_bo_create_external(uint32_t ctx_id,
 }
 
 static inline void *
-oneios_guest_bo_bind_device(uint32_t ctx_id, uint32_t res_id, struct vkr_device *dev)
+oneios_guest_bo_bind_device(uint32_t ctx_id,
+                            uint32_t res_id,
+                            struct vkr_device *dev,
+                            uint32_t property_flags)
 {
    call_once(&oneios_shadow_once, oneios_shadow_once_init);
    mtx_lock(&oneios_shadow_mutex);
    list_for_each_entry (struct oneios_dma_bo, bo, &oneios_shadow_list, link) {
       if (bo->ctx_id == ctx_id && bo->res_id == res_id && bo->guest_alive) {
          bo->dev = dev;
+         bo->property_flags = property_flags;
          bo->refs++;
          mtx_unlock(&oneios_shadow_mutex);
          return bo;
@@ -821,42 +852,36 @@ oneios_dma_bo_export_shadow(struct vkr_device *dev,
       return false;
    }
 
-   int dma_fd = os_dupfd_cloexec(bo->base_fd);
-   if (dma_fd < 0) {
-      close(dup_pool_fd);
-      vkr_shm_pool_free_ext(shadow_ptr, bo->size);
-      return false;
-   }
-
-   uint8_t *dma_ptr = mmap(NULL, bo->size, PROT_READ | PROT_WRITE, MAP_SHARED, dma_fd, 0);
+   uint8_t *dma_ptr = mmap(NULL, bo->size, PROT_READ | PROT_WRITE, MAP_SHARED, bo->base_fd, 0);
    if (dma_ptr == MAP_FAILED) {
-      close(dma_fd);
       close(dup_pool_fd);
       vkr_shm_pool_free_ext(shadow_ptr, bo->size);
       return false;
    }
 
-   uint8_t *last_ptr = calloc(1, bo->size);
-   if (!last_ptr) {
+   uint64_t *page_hashes = calloc(bo->size >> 12, sizeof(uint64_t));
+   if (!page_hashes) {
       munmap(dma_ptr, bo->size);
-      close(dma_fd);
       close(dup_pool_fd);
       vkr_shm_pool_free_ext(shadow_ptr, bo->size);
       return false;
    }
 
    memset(shadow_ptr, 0, bo->size);
-   oneios_dma_buf_sync(dma_fd, ONEIOS_DMA_BUF_SYNC_START | ONEIOS_DMA_BUF_SYNC_WRITE);
+   oneios_dma_buf_sync(bo->base_fd, ONEIOS_DMA_BUF_SYNC_START | ONEIOS_DMA_BUF_SYNC_WRITE);
    memset(dma_ptr, 0, bo->size);
-   oneios_dma_buf_sync(dma_fd, ONEIOS_DMA_BUF_SYNC_END | ONEIOS_DMA_BUF_SYNC_WRITE);
+   oneios_dma_buf_sync(bo->base_fd, ONEIOS_DMA_BUF_SYNC_END | ONEIOS_DMA_BUF_SYNC_WRITE);
+   uint64_t zero_hash = oneios_hash_page4k(shadow_ptr);
+   for (uint64_t i = 0; i < (bo->size >> 12); i++)
+      page_hashes[i] = zero_hash;
 
    call_once(&oneios_shadow_once, oneios_shadow_once_init);
    mtx_lock(&oneios_shadow_mutex);
    bo->dev = dev;
-   bo->dma_fd = dma_fd;
    bo->dma_ptr = dma_ptr;
    bo->shadow_ptr = shadow_ptr;
-   bo->last_ptr = last_ptr;
+   bo->page_hashes = page_hashes;
+   bo->property_flags |= VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
    if (!bo->in_list) {
       list_addtail(&bo->link, &oneios_shadow_list);
       bo->in_list = true;
@@ -890,8 +915,13 @@ oneios_shadow_sync_to_gpu(struct vkr_device *dev)
    const uint8_t *ram_base = oneios_get_ram(&ram_sz);
    uint64_t dirty_pages = 0;
    mtx_lock(&oneios_shadow_mutex);
+   struct oneios_dev_gen *gen = oneios_dev_gen_get_locked(dev);
+   if (gen)
+      gen->submit_gen++;
    list_for_each_entry (struct oneios_dma_bo, bo, &oneios_shadow_list, link) {
-      if (bo->dev != dev || !bo->dma_ptr || !bo->last_ptr)
+      if (bo->dev != dev || !bo->dma_ptr || !bo->page_hashes)
+         continue;
+      if (!bo->is_external && !(bo->property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
          continue;
       bool use_segs = bo->guest_alive && bo->entries && ram_base;
       if (!use_segs && !bo->shadow_ptr)
@@ -913,27 +943,20 @@ oneios_shadow_sync_to_gpu(struct vkr_device *dev)
          } else {
             s_page = bo->shadow_ptr + off;
          }
-         uint8_t *l_page = bo->last_ptr + off;
-         if (memcmp(s_page, l_page, 4096) == 0)
+         uint64_t h = oneios_hash_page4k(s_page);
+         uint64_t pidx = off >> 12;
+         if (h == bo->page_hashes[pidx])
             continue;
          if (!bo_dirty) {
-            oneios_dma_buf_sync(bo->dma_fd, ONEIOS_DMA_BUF_SYNC_START | ONEIOS_DMA_BUF_SYNC_WRITE);
+            oneios_dma_buf_sync(bo->base_fd, ONEIOS_DMA_BUF_SYNC_START | ONEIOS_DMA_BUF_SYNC_WRITE);
             bo_dirty = true;
          }
-         const uint64_t *s = (const uint64_t *)s_page;
-         uint64_t *l = (uint64_t *)l_page;
-         uint64_t *d = (uint64_t *)(bo->dma_ptr + off);
-         for (size_t i = 0; i < 4096 / sizeof(uint64_t); i++) {
-            uint64_t sv = s[i];
-            if (sv != l[i]) {
-               d[i] = sv;
-               l[i] = sv;
-            }
-         }
+         memcpy(bo->dma_ptr + off, s_page, 4096);
+         bo->page_hashes[pidx] = h;
          dirty_pages++;
       }
       if (bo_dirty)
-         oneios_dma_buf_sync(bo->dma_fd, ONEIOS_DMA_BUF_SYNC_END | ONEIOS_DMA_BUF_SYNC_WRITE);
+         oneios_dma_buf_sync(bo->base_fd, ONEIOS_DMA_BUF_SYNC_END | ONEIOS_DMA_BUF_SYNC_WRITE);
    }
    mtx_unlock(&oneios_shadow_mutex);
 
@@ -957,13 +980,23 @@ oneios_shadow_sync_from_gpu(struct vkr_device *dev)
    uint8_t *ram_base = oneios_get_ram(&ram_sz);
    uint64_t dirty_pages = 0;
    mtx_lock(&oneios_shadow_mutex);
+   struct oneios_dev_gen *gen = oneios_dev_gen_get_locked(dev);
+   if (gen) {
+      if (gen->synced_gen == gen->submit_gen) {
+         mtx_unlock(&oneios_shadow_mutex);
+         return;
+      }
+      gen->synced_gen = gen->submit_gen;
+   }
    list_for_each_entry (struct oneios_dma_bo, bo, &oneios_shadow_list, link) {
-      if (bo->dev != dev || !bo->dma_ptr || !bo->last_ptr)
+      if (bo->dev != dev || !bo->dma_ptr || !bo->page_hashes)
+         continue;
+      if (!bo->is_external && !(bo->property_flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT))
          continue;
       bool use_segs = bo->guest_alive && bo->entries && ram_base;
       if (!use_segs && !bo->shadow_ptr)
          continue;
-      oneios_dma_buf_sync(bo->dma_fd, ONEIOS_DMA_BUF_SYNC_START | ONEIOS_DMA_BUF_SYNC_READ);
+      oneios_dma_buf_sync(bo->base_fd, ONEIOS_DMA_BUF_SYNC_START | ONEIOS_DMA_BUF_SYNC_READ);
       uint32_t seg = 0;
       uint32_t seg_pos = 0;
       for (uint64_t off = 0; off < bo->size; off += 4096) {
@@ -981,22 +1014,15 @@ oneios_shadow_sync_from_gpu(struct vkr_device *dev)
             s_page = bo->shadow_ptr + off;
          }
          const uint8_t *d_page = bo->dma_ptr + off;
-         uint8_t *l_page = bo->last_ptr + off;
-         if (memcmp(d_page, l_page, 4096) == 0)
+         uint64_t h = oneios_hash_page4k(d_page);
+         uint64_t pidx = off >> 12;
+         if (h == bo->page_hashes[pidx])
             continue;
-         const uint64_t *d = (const uint64_t *)d_page;
-         uint64_t *l = (uint64_t *)l_page;
-         uint64_t *s = (uint64_t *)s_page;
-         for (size_t i = 0; i < 4096 / sizeof(uint64_t); i++) {
-            uint64_t dv = d[i];
-            if (dv != l[i]) {
-               s[i] = dv;
-               l[i] = dv;
-            }
-         }
+         memcpy(s_page, d_page, 4096);
+         bo->page_hashes[pidx] = h;
          dirty_pages++;
       }
-      oneios_dma_buf_sync(bo->dma_fd, ONEIOS_DMA_BUF_SYNC_END | ONEIOS_DMA_BUF_SYNC_READ);
+      oneios_dma_buf_sync(bo->base_fd, ONEIOS_DMA_BUF_SYNC_END | ONEIOS_DMA_BUF_SYNC_READ);
    }
    mtx_unlock(&oneios_shadow_mutex);
 
@@ -1076,7 +1102,7 @@ vkr_gbm_get_fd_info_from_allocation_info(UNUSED struct vkr_physical_device *phys
    mem->gbm_bo = gbm_bo;
 #ifdef __ANDROID__
    if (res_info && !mem->gbm_bo)
-      mem->gbm_bo = oneios_guest_bo_bind_device(ctx->ctx_id, res_info->resourceId, dev);
+      mem->gbm_bo = oneios_guest_bo_bind_device(ctx->ctx_id, res_info->resourceId, dev, property_flags);
 #endif"""
     assert old_bind in txt, "vkr_device_memory.c mem->gbm_bo bind hook not found"
     txt = txt.replace(old_bind, new_bind, 1)

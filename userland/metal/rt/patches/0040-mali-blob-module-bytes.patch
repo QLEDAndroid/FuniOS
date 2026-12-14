@@ -1,0 +1,38 @@
+# Raise IdentityDomains module constant-blob limit from 64 KiB to 512 KiB.
+# MercuryPosterExtension's Flocon shader routes 192 KiB (196608 B) ramp tables through the constant blob,
+# which metal2vulkan-runtime compiles under PointerDomain::Identity (BlobHome::Module) and refuses above MODULE_BYTES.
+diff --git a/crates/metal2vulkan/src/memory/blob.rs b/crates/metal2vulkan/src/memory/blob.rs
+index d89b6b9bb..2126925a7 100644
+--- a/crates/metal2vulkan/src/memory/blob.rs
++++ b/crates/metal2vulkan/src/memory/blob.rs
+@@ -52,7 +52,7 @@ pub struct BlobUse {
+ /// `alloca::MAX_UNSHARED`, the most the typed objects of one function may declare. A typed
+ /// constant up to that size is already a `Private` variable with its initializer, so the module's
+ /// blob gives the make no larger initializer than one of those does.
+-pub const MODULE_BYTES: u64 = crate::memory::alloca::MAX_UNSHARED;
++pub const MODULE_BYTES: u64 = 512 * 1024;
+ 
+ /// The bytes the module's words of a blob of `len` bytes cover: `len` rounded up to 16, the
+ /// padding a bound blob's range covers.
+diff --git a/crates/metal2vulkan/src/tests/engine_identity.rs b/crates/metal2vulkan/src/tests/engine_identity.rs
+index b31df78e4..f4f6e0694 100644
+--- a/crates/metal2vulkan/src/tests/engine_identity.rs
++++ b/crates/metal2vulkan/src/tests/engine_identity.rs
+@@ -4272,7 +4272,7 @@ fn the_constant_blob_is_the_modules_words_under_the_identity_domains() {
+ #[test]
+ fn a_constant_blob_past_the_modules_bound_is_refused_naming_its_size() {
+     use super::engine_pointer_memory::{assemble, kernel};
+-    let decls = "@big = internal addrspace(2) constant [16400 x i32] zeroinitializer, align 4\n";
++    let decls = "@big = internal addrspace(2) constant [131100 x i32] zeroinitializer, align 4\n";
+     let body = "  %p = getelementptr i8, ptr addrspace(2) @big, i32 6
+   %v = load i16, ptr addrspace(2) %p, align 2
+   %vz = zext i16 %v to i32
+@@ -4282,7 +4282,7 @@ fn a_constant_blob_past_the_modules_bound_is_refused_naming_its_size() {
+     let Some(bc) = assemble(name, &kernel(name, 1, body, decls)) else {
+         return;
+     };
+-    let bytes = 16400 * 4;
++    let bytes = 131100 * 4;
+     assert!(bytes > crate::memory::blob::MODULE_BYTES);
+     for stem in PROFILES {
+         let default =

@@ -539,7 +539,11 @@ fn render_descriptor(device: Option<&NmbDevice>, descriptor: *const NmbRenderPip
     }
     out.depth_format = optional_format(d.depth_format)?;
     out.stencil_format = optional_format(d.stencil_format)?;
-    out.raster_sample_count = d.samples.max(1) as u32;
+    out.raster_sample_count = if let Some(dev) = device {
+        super::supported_samples(&dev.device, d.samples.max(1))?
+    } else {
+        u32::try_from(d.samples.max(1)).map_err(|_| format!("sample count {} is past 32 bits", d.samples))?
+    };
     out.input_primitive_topology = raw::<PrimitiveTopologyClass>(d.topology, "topology")?;
     out.rasterization_enabled = d.rasterization != 0;
     if d.vertex_inputs != 0 {

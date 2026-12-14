@@ -112,6 +112,22 @@ pub(crate) fn pixel_format(value: u64, what: &str) -> Result<rt::PixelFormat, St
     raw::<rt::PixelFormat>(value, what).map(stored)
 }
 
+/// Maps a requested MSAA sample count to the lowest count the Vulkan device supports (`1` stays `1`).
+/// Mali-G610 reports `framebufferColorSampleCounts = 0x1d` (`{1, 4, 8, 16}` without `2`) while
+/// PridePosterExtension still requests 2x MSAA textures and resolve passes (`pass.rs` refuses resolve on 1x).
+pub(crate) fn supported_samples(device: &rt::Device, asked: u64) -> Result<u32, String> {
+    let n = u32::try_from(asked.max(1)).map_err(|_| format!("sample count {asked} is past 32 bits"))?;
+    if n <= 1 || device.supports_texture_sample_count(n) {
+        return Ok(n);
+    }
+    for candidate in [4u32, 8, 16, 32, 64] {
+        if candidate >= n && device.supports_texture_sample_count(candidate) {
+            return Ok(candidate);
+        }
+    }
+    Ok(n)
+}
+
 pub(crate) fn e<E: std::fmt::Display>(what: &'static str) -> impl FnOnce(E) -> String {
     move |error| format!("{what}: {error}")
 }

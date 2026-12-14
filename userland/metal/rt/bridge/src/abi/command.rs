@@ -670,7 +670,11 @@ pub extern "C" fn nmb_render_encoder_new(command_buffer: *mut NmbCommandBuffer, 
         pass.render_target_width = u32_of(d.width, "width")?;
         pass.render_target_height = u32_of(d.height, "height")?;
         pass.render_target_array_length = u32_of(d.array_length, "array length")?;
-        pass.default_raster_sample_count = u32_of(d.samples, "samples")?;
+        pass.default_raster_sample_count = if d.samples > 1 {
+            super::supported_samples(&device_of(c.device).device, d.samples)?
+        } else {
+            u32_of(d.samples, "samples")?
+        };
         if !d.visibility.is_null() {
             let v = get(d.visibility)?;
             pass.visibility_result_buffer = Some(v.buffer.clone());

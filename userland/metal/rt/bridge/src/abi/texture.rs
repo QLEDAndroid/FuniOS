@@ -36,6 +36,8 @@ pub struct NmbTexture {
     /// The Metal pixel format asked for (0: the texture's own): rt holds some of Apple's in another (`super::stored`), and
     /// `nmb_texture_describe` answers this one.
     asked: u64,
+    /// The Metal sample count asked for (`nmb_texture_describe` answers this even if promoted for Mali `0x1d`).
+    asked_samples: u64,
     /// An extended-range texture over a buffer (`over_buffer_xr`): the buffer whose bytes are Apple's, where the CPU's
     /// `replaceRegion` and `getBytes` take and read them.
     xr_over: Option<XrOver>,
@@ -112,6 +114,7 @@ impl NmbTexture {
             texture,
             key,
             asked: source.format,
+            asked_samples: source.samples.max(1),
             xr_over: None,
             device: d as *const NmbDevice,
             index,
@@ -123,6 +126,12 @@ impl NmbTexture {
             heap: None,
         }
     }
+}
+
+/// Promotes an unsupported MSAA sample count (e.g. `2` -> `4` on Mali `0x1d`) to the lowest supported count.
+fn promote_samples(device: &rt::Device, desc: &mut rt::TextureDescriptor, source: &NmbTextureDescriptor) -> Result<(), String> {
+    desc.sample_count = super::supported_samples(device, source.samples.max(1))?;
+    Ok(())
 }
 
 /// Makes a texture at a new index where a shader may reach it; the index goes back where the make fails.
@@ -145,7 +154,8 @@ pub extern "C" fn nmb_texture_new_swizzle(device: *mut NmbDevice, descriptor_: *
                                           -> *mut NmbTexture {
     guard(std::ptr::null_mut(), || {
         let d = get(device)?;
-        let (desc, source) = descriptor(descriptor_, swizzle)?;
+        let (mut desc, source) = descriptor(descriptor_, swizzle)?;
+        promote_samples(&d.device, &mut desc, source)?;
         let (t, index) = at_index(d, desc.pixel_format, desc.usage, |i| d.device.new_texture(&desc, i)).map_err(|w| format!("texture: {w}"))?;
         Ok(boxed(NmbTexture::new(t, d, index, source, next_root_key())))
     })
@@ -164,7 +174,8 @@ fn over_buffer(buffer: *mut NmbBuffer, descriptor_: *const NmbTextureDescriptor,
     }
     let b = get(buffer)?;
     let d = device_of(b.device);
-    let (desc, source) = descriptor(descriptor_, swizzle)?;
+    let (mut desc, source) = descriptor(descriptor_, swizzle)?;
+    promote_samples(&d.device, &mut desc, source)?;
     let (t, index) = at_index(d, desc.pixel_format, desc.usage, |i| b.buffer.new_texture(&desc, i, offset, bytes_per_row))
         .map_err(|w| format!("texture over a buffer: {w}"))?;
     Ok(boxed(NmbTexture::new(t, d, index, source, b.key)))
@@ -180,6 +191,7 @@ fn over_buffer_xr(buffer: *mut NmbBuffer, descriptor_: *const NmbTextureDescript
     let b = get(buffer)?;
     let d = device_of(b.device);
     let (mut desc, source) = descriptor(descriptor_, swizzle)?;
+    promote_samples(&d.device, &mut desc, source)?;
     desc.pixel_format = asked;
     let usage = desc.usage | TextureUsage::SHADER_WRITE;
     let (t, index) = at_index(d, super::stored(asked), usage, |i| b.buffer.new_xr_texture(&desc, i, offset, bytes_per_row, planes))
@@ -221,6 +233,7 @@ pub extern "C" fn nmb_texture_new_on_surface_swizzle(buffer: *mut NmbBuffer, des
             let b = get(buffer)?;
             let d = device_of(b.device);
             let (mut desc, source) = descriptor(descriptor_, swizzle)?;
+            promote_samples(&d.device, &mut desc, source)?;
             desc.pixel_format = asked;
             let spec = rt::YcbcrSpec {
                 luma_offset: offset,
@@ -310,6 +323,7 @@ fn view(texture: *mut NmbTexture, format: u64, kind: Option<u64>, levels: *const
     }, t.key);
     out.framebuffer_only = t.framebuffer_only;
     out.asked = asked;
+    out.asked_samples = t.asked_samples;
     if is_xr {
         out.xr_over = t.xr_over.clone();
     }
@@ -358,7 +372,7 @@ pub extern "C" fn nmb_texture_describe(texture: *const NmbTexture, out: *mut Nmb
             height: d.height as u64,
             depth: d.depth as u64,
             levels: d.mipmap_level_count as u64,
-            samples: d.sample_count as u64,
+            samples: if t.asked_samples != 0 { t.asked_samples } else { d.sample_count as u64 },
             array_length: d.array_length as u64,
             usage: d.usage.as_raw() as u64,
             options: t.options,
@@ -572,6 +586,7 @@ pub extern "C" fn nmb_heap_new_texture_swizzle(heap: *const NmbHeap, descriptor_
         let h = get(heap)?;
         let d = device_of(h.device);
         let (mut desc, source) = descriptor(descriptor_, swizzle)?;
+        promote_samples(&d.device, &mut desc, source)?;
         desc.storage_mode = Options(h.options).storage_mode();
         let (at, placed) = if offset == u64::MAX {
             let sa = d.device.heap_texture_size_and_align(&desc).map_err(e("heap texture size"))?;
@@ -610,8 +625,10 @@ pub extern "C" fn nmb_heap_new_texture(heap: *const NmbHeap, descriptor_: *const
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_device_heap_texture_size_and_align(device: *const NmbDevice, descriptor_: *const NmbTextureDescriptor, out: *mut u64) -> bool {
     guard(false, || {
-        let (desc, _) = descriptor(descriptor_, 0)?;
-        let sa = get(device)?.device.heap_texture_size_and_align(&desc).map_err(e("heap texture size"))?;
+        let dev = get(device)?;
+        let (mut desc, source) = descriptor(descriptor_, 0)?;
+        promote_samples(&dev.device, &mut desc, source)?;
+        let sa = dev.device.heap_texture_size_and_align(&desc).map_err(e("heap texture size"))?;
         let align = sa.align.max(1);
         let out = words(out as *const u64, 2, "answer")?.as_ptr() as *mut u64;
         // SAFETY: the header's two words.

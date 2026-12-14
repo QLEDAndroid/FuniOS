@@ -23,6 +23,11 @@ jobs:
       - name: Setup NDK, Rust & oneios-tool
         run: .github/scripts/setup-build.sh
 
+      - name: Run host unit tests (display + battery)
+        run: |
+          cargo test --manifest-path runtime/Cargo.toml -p oneios-display --lib
+          cargo test --manifest-path runtime/Cargo.toml -p onebridges --lib battery
+
       - name: Fetch virglrenderer
         run: |
           scripts/setup/get-references.sh virglrenderer

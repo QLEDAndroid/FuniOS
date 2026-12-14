@@ -208,6 +208,14 @@ fn read_number(dir: &str, supply: &str, name: &str) -> Option<i64> {
 pub fn read_raw_for(dir: &str, battery: &str, supplies: &[impl AsRef<str>]) -> Option<Raw> {
     let num = |name: &str| read_number(dir, battery, name);
     let capacity = Some(num("capacity")?);
+    let mut charge_full = num("charge_full");
+    let mut charge_full_design = num("charge_full_design");
+    if charge_full_design.is_none() {
+        if let Some(mtk_fcc) = read_number(dir, "mtk_battery", "charge_full").filter(|&v| v > 0) {
+            charge_full_design = charge_full;
+            charge_full = Some(mtk_fcc);
+        }
+    }
     Some(Raw {
         status: read_text(dir, battery, "status", 23).unwrap_or_default(),
         capacity,
@@ -215,8 +223,8 @@ pub fn read_raw_for(dir: &str, battery: &str, supplies: &[impl AsRef<str>]) -> O
         temp: num("temp"),
         voltage: num("voltage_now"),
         current: num("current_now"),
-        charge_full: num("charge_full"),
-        charge_full_design: num("charge_full_design"),
+        charge_full,
+        charge_full_design,
         cycles: num("cycle_count").or_else(|| num("battery_cycle")), // Samsung's name
         plugged: supplies.iter().any(|s| read_number(dir, s.as_ref(), "online").is_some_and(|online| online > 0)),
     })

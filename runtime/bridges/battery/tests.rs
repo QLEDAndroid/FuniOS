@@ -544,3 +544,48 @@ fn treble_power_supply_discovery() {
     let (_, _, raw) = read_raw_treble(&dir).unwrap();
     assert!(!raw.plugged);
 }
+
+#[test]
+fn mtk_battery_charge_full_fallback() {
+    let root = Root::new("mtk-fcc");
+    let (r0, dir) = (&root.0, root.s());
+    for (supply, name, text) in [
+        ("battery", "capacity", "72\n"),
+        ("battery", "status", "Charging\n"),
+        ("battery", "present", "1\n"),
+        ("battery", "current_now", "-316700\n"),
+        ("battery", "charge_full", "4500000\n"),
+        ("mtk_battery", "charge_full", "2946000\n"),
+        ("usb", "online", "1\n"),
+    ] {
+        write_node(r0, supply, name, text);
+    }
+
+    let raw = read_raw(&dir, &SUPPLIES).unwrap();
+    assert_eq!(raw.charge_full, Some(2946000));
+    assert_eq!(raw.charge_full_design, Some(4500000));
+    let mut u = Units::default();
+    let sample = raw.map(&mut u, 0);
+    assert_eq!(sample.full_mah, 2946);
+    assert_eq!(sample.design_mah, 4500);
+    assert_eq!(sample.current_ma, 316);
+    assert!(sample.charging && sample.plugged);
+
+    // Non-positive mtk_battery/charge_full must not override battery/charge_full.
+    write_node(r0, "mtk_battery", "charge_full", "0\n");
+    let raw_zero = read_raw(&dir, &SUPPLIES).unwrap();
+    assert_eq!(raw_zero.charge_full, Some(4500000));
+    assert_eq!(raw_zero.charge_full_design, None);
+
+    write_node(r0, "mtk_battery", "charge_full", "-100\n");
+    let raw_neg = read_raw(&dir, &SUPPLIES).unwrap();
+    assert_eq!(raw_neg.charge_full, Some(4500000));
+    assert_eq!(raw_neg.charge_full_design, None);
+
+    // Explicit battery/charge_full_design disables mtk_battery fallback.
+    write_node(r0, "mtk_battery", "charge_full", "2946000\n");
+    write_node(r0, "battery", "charge_full_design", "5000000\n");
+    let raw_design = read_raw(&dir, &SUPPLIES).unwrap();
+    assert_eq!(raw_design.charge_full, Some(4500000));
+    assert_eq!(raw_design.charge_full_design, Some(5000000));
+}

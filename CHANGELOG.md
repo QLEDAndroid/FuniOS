@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+- **Vivo V27 AHB Fullscreen Scaling & Real MTK Battery Health (`runtime/display/src/jni.rs`, `runtime/bridges/battery/{mod,tests}.rs`, `.github/workflows/build-v27.yml`):**
+  - Added `ANativeWindow_getWidth`/`Height` and `ASurfaceTransaction_setGeometry` inside `Ahb::post` (`first.is_some()`) so scaled AHB guest frames (`buf != dst`, e.g. `720x1600`) stretch fullscreen to the parent window (`1080x2400`) while keeping native `1:1` frames untouched.
+  - Added `mtk_battery/charge_full` fallback in `read_raw_for` when `battery/charge_full_design` is missing (`battery/charge_full` becomes `design`, positive `mtk_battery/charge_full` becomes real `charge_full`), plus `mtk_battery_charge_full_fallback` unit tests and host `cargo test` checks in `build-v27.yml`.
+
 ### Changed
 - **`metal2vulkan-rt` CI + `vivo-v27` 6+2 MT6886 profile (`.github/workflows/build-v27-metal.yml`, `runtime/bridges/hw/host_device.rs`, `runtime/xnuhost/src/{config,session/bridges}.rs`):**
   - Switched `build-v27-metal.yml` from legacy `--no-metal-rt` to `metal2vulkan-rt` (`out/metal-rt/root`), added `build guest metal-rt source` + `python3 tools/v27/patch-mali-metal-floor.py` in stage, and added `.github/workflows/build-v27-metal.yml` to the `metal-cache` key.

@@ -105,6 +105,8 @@ struct ARect {
 extern "C" {
     fn ANativeWindow_fromSurface(env: Env, surface: Jobject) -> *mut ANativeWindow;
     fn ANativeWindow_release(window: *mut ANativeWindow);
+    fn ANativeWindow_getWidth(window: *mut ANativeWindow) -> i32;
+    fn ANativeWindow_getHeight(window: *mut ANativeWindow) -> i32;
     fn ANativeWindow_setBuffersGeometry(window: *mut ANativeWindow, width: i32, height: i32, format: i32) -> i32;
     fn ANativeWindow_lock(window: *mut ANativeWindow, buffer: *mut ANativeWindowBuffer, dirty: *mut ARect) -> i32;
     fn ANativeWindow_unlockAndPost(window: *mut ANativeWindow) -> i32;
@@ -427,6 +429,13 @@ extern "C" {
         sc: *mut ASurfaceControl,
         parent: *mut ASurfaceControl,
     );
+    fn ASurfaceTransaction_setGeometry(
+        t: *mut ASurfaceTransaction,
+        sc: *mut ASurfaceControl,
+        source: *const ARect,
+        destination: *const ARect,
+        transform: i32,
+    );
     fn ASurfaceTransactionStats_getPreviousReleaseFenceFd(
         stats: *mut ASurfaceTransactionStats,
         sc: *mut ASurfaceControl,
@@ -483,6 +492,8 @@ struct Ahb {
     parent: *mut ASurfaceControl,
     sc: *mut ASurfaceControl,
     buffers: [*mut AHardwareBuffer; xhd::present::SLOTS],
+    buf_w: u32,
+    buf_h: u32,
     hz: i32,
 }
 
@@ -493,7 +504,15 @@ unsafe impl Send for Ahb {}
 impl Ahb {
     /// window: the layer's (owned by its Window, which outlives this: both are in nRun's Present, the window last).
     fn new(window: *mut ANativeWindow, hz: i32, parent: *mut ASurfaceControl) -> Ahb {
-        Ahb { window, parent, sc: std::ptr::null_mut(), buffers: [std::ptr::null_mut(); xhd::present::SLOTS], hz }
+        Ahb {
+            window,
+            parent,
+            sc: std::ptr::null_mut(),
+            buffers: [std::ptr::null_mut(); xhd::present::SLOTS],
+            buf_w: 0,
+            buf_h: 0,
+            hz,
+        }
     }
 
     fn desc(width: u32, height: u32, format: i32) -> AHardwareBufferDesc {
@@ -541,6 +560,8 @@ impl xhd::present::Backend for Ahb {
             return Err(if error != 0 { error } else { -libc::ENOMEM });
         }
         self.buffers[slot] = b;
+        self.buf_w = width;
+        self.buf_h = height;
         let mut got = AHardwareBufferDesc::default();
         // SAFETY: a live buffer; got is written by the call.
         unsafe { AHardwareBuffer_describe(b, &mut got) };
@@ -587,8 +608,9 @@ impl xhd::present::Backend for Ahb {
         }
         let area = rect(&damage);
         let context = Box::into_raw(Box::new(Completion { sc: self.sc, done })) as *mut c_void;
-        // SAFETY: a live transaction, child and buffer; the transaction takes the acquire fence (setBuffer) and the
-        // completion's context (taken back once in `completed`).
+        // SAFETY: a live transaction, child, buffer, and window (Window outlives Ahb in Present); the transaction takes
+        // the acquire fence (setBuffer) and the completion's context (taken back once in `completed`); &src/&dst point
+        // to valid stack ARects for ASurfaceTransaction_setGeometry.
         unsafe {
             ASurfaceTransaction_setBuffer(t, self.sc, self.buffers[slot], acquire.map_or(-1, IntoRawFd::into_raw_fd));
             ASurfaceTransaction_setDamageRegion(t, self.sc, &area, 1);
@@ -598,6 +620,13 @@ impl xhd::present::Backend for Ahb {
                 ASurfaceTransaction_setBufferDataSpace(t, self.sc, dataspace);
                 if self.hz > 0 {
                     ASurfaceTransaction_setFrameRate(t, self.sc, self.hz as f32, 0);
+                }
+                let dst_w = ANativeWindow_getWidth(self.window);
+                let dst_h = ANativeWindow_getHeight(self.window);
+                if dst_w > 0 && dst_h > 0 && (self.buf_w as i32 != dst_w || self.buf_h as i32 != dst_h) {
+                    let src = ARect { left: 0, top: 0, right: self.buf_w as i32, bottom: self.buf_h as i32 };
+                    let dst = ARect { left: 0, top: 0, right: dst_w, bottom: dst_h };
+                    ASurfaceTransaction_setGeometry(t, self.sc, &src, &dst, 0);
                 }
             }
             ASurfaceTransaction_setOnComplete(t, context, completed);

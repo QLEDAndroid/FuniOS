@@ -1,6 +1,6 @@
 # Vivo V27 5G (`V2231`) — iOS 27.0.1 (`24A446`) Project Handoff
 
-**Last updated:** `2026-12-14` (`metal2vulkan-rt` CI + `oneios-venus` FD/shadow-sync hardening + `vivo-v27` 6+2 MT6886 profile + `0116` `max_mem/8` scaling)  
+**Last updated:** `2026-12-14` (Vivo V27 AHB fullscreen scaling + `mtk_battery/charge_full` real FCC fix + `build-v27.yml` host tests; `metal2vulkan-rt` build in progress)  
 **Latest Checkpoint:** Live `--ram 2048M` boot of `2ac7ed9` kept host `MemAvailable >= 310 MiB` with zero OOM/RAM valve unlocks, delivered physical touch (`112` HID reports, `0` dropped), scanned `273/273` `ahb` frames, played `117840` audio frames (`device 3`), and attached `2` cameras (`H9ISP`), but hit `launchd` recovery reboot after 3 `backboardd` crashes (`SIGSEGV far=0x8` in `vn_renderer_shmem_cache_get` `list_del` + `SIGABRT` `vn_ring_submit abort on fatal`). Root cause: `dw_shmem_create()` in `tools/v27/vn_renderer_darwin.c` returned cached shmem without resetting `cached->refcount = VN_REFCOUNT_INIT(1)`, causing UAF/list corruption; patched and rebuilt via `build-v27-metal.yml` (which also seeds `oneios-tool` + `metal-cache`).  
 **Related:** [Status](vivo-v27.md) · [Architecture Audit](vivo-v27-audit.md) · [Changelog](../CHANGELOG.md)
 

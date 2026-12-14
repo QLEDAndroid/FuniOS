@@ -11,6 +11,7 @@ on:
           - macos-15-intel
           - macos-26-intel
           - macos-26
+          - macos-15
           - xcode-27
       target:
         description: 'Guest target ("<product> <build>")'
@@ -96,11 +97,23 @@ jobs:
         if: steps.metal-cache.outputs.cache-hit != 'true' || inputs.force_full_metal
         run: |
           set -euo pipefail
-          brew install llvm shaderc glslang spirv-tools
-          glslc --version
-          LLVM_PREFIX=$(brew --prefix llvm)
-          echo "$LLVM_PREFIX/bin" >> "$GITHUB_PATH"
-          "$LLVM_PREFIX/bin/llvm-as" --version
+          if [ "$(uname -m)" = "arm64" ]; then
+            brew install llvm shaderc glslang spirv-tools
+            glslc --version
+            LLVM_PREFIX=$(brew --prefix llvm)
+            echo "$LLVM_PREFIX/bin" >> "$GITHUB_PATH"
+            "$LLVM_PREFIX/bin/llvm-as" --version
+          else
+            # Homebrew dropped macOS x86_64 bottles for llvm/shaderc; use official prebuilt LLVM binary (contains llvm-as/llvm-ar/llvm-nm).
+            LLVM_DIR="$RUNNER_TEMP/llvm-19.1.7"
+            mkdir -p "$LLVM_DIR"
+            curl -fL --retry 3 -o "$RUNNER_TEMP/llvm.tar.xz" \
+              "https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/LLVM-19.1.7-macOS-X64.tar.xz"
+            tar -xJf "$RUNNER_TEMP/llvm.tar.xz" -C "$LLVM_DIR" --strip-components=1
+            rm -f "$RUNNER_TEMP/llvm.tar.xz"
+            echo "$LLVM_DIR/bin" >> "$GITHUB_PATH"
+            "$LLVM_DIR/bin/llvm-as" --version
+          fi
 
       - name: Install Rust 1.98.0 + rust-src (when needed)
         if: steps.tool-cache.outputs.cache-hit != 'true' || steps.metal-cache.outputs.cache-hit != 'true' || inputs.force_full_metal

@@ -1,5 +1,5 @@
 diff --git a/crates/metal2vulkan-runtime/src/arrays.rs b/crates/metal2vulkan-runtime/src/arrays.rs
-index 10573ac..e6831ca 100644
+index 10573ac..683be9d 100644
 --- a/crates/metal2vulkan-runtime/src/arrays.rs
 +++ b/crates/metal2vulkan-runtime/src/arrays.rs
 @@ -306,6 +306,49 @@ impl Grants {
@@ -152,17 +152,16 @@ index 10573ac..e6831ca 100644
              .image_layout(vk::ImageLayout::GENERAL)];
          if let Some(second) = second {
              // SAFETY: the caller's contract.
-@@ -642,7 +731,8 @@ impl Arrays {
+@@ -642,7 +731,7 @@ impl Arrays {
          (view, layout): (vk::ImageView, vk::ImageLayout),
      ) {
          let second = [vk::DescriptorImageInfo::default()
 -            .image_view(view)
 +            .image_view(self.sampled_or_null(view))
-+            .image_layout(layout)];
              .image_layout(layout)];
          let write = write(
              self.set,
-@@ -879,7 +969,7 @@ impl Arrays {
+@@ -879,7 +968,7 @@ impl Arrays {
          let infos: Vec<vk::DescriptorImageInfo> = (views.iter())
              .map(|&view| {
                  vk::DescriptorImageInfo::default()
@@ -171,7 +170,7 @@ index 10573ac..e6831ca 100644
                      .image_layout(vk::ImageLayout::GENERAL)
              })
              .collect();
-@@ -961,6 +1051,7 @@ impl Arrays {
+@@ -961,6 +1050,7 @@ impl Arrays {
              pool: Some(self.pool),
              plain: Some(self.plain),
              compare: Some(self.compare),
@@ -179,7 +178,7 @@ index 10573ac..e6831ca 100644
          };
          // SAFETY: the caller's contract.
          unsafe { made.destroy(device, counters) };
-@@ -975,17 +1066,19 @@ struct Made {
+@@ -975,17 +1065,19 @@ struct Made {
      pool: Option<vk::DescriptorPool>,
      plain: Option<vk::Sampler>,
      compare: Option<vk::Sampler>,
@@ -200,7 +199,7 @@ index 10573ac..e6831ca 100644
      ) -> Result<Arrays, Error> {
          let sampled = sampled_images(seconds);
          let bindings = buffer_bindings();
-@@ -1068,8 +1161,13 @@ impl Made {
+@@ -1068,8 +1160,13 @@ impl Made {
          self.plain = Some(plain);
          let compare = default(true)?;
          self.compare = Some(compare);
@@ -215,7 +214,7 @@ index 10573ac..e6831ca 100644
          Ok(Arrays {
              first,
              layout,
-@@ -1078,6 +1176,7 @@ impl Made {
+@@ -1078,6 +1175,7 @@ impl Made {
              plain,
              compare,
              seconds,
@@ -223,7 +222,7 @@ index 10573ac..e6831ca 100644
              grants: Mutex::new(Grants::new()),
              samplers: Mutex::new(
                  vec![[plain, compare, plain]; SAMPLER_ELEMENTS as usize].into_boxed_slice(),
-@@ -1085,12 +1184,239 @@ impl Made {
+@@ -1085,12 +1183,239 @@ impl Made {
          })
      }
  
@@ -463,7 +462,7 @@ index 10573ac..e6831ca 100644
              for sampler in [self.plain, self.compare].into_iter().flatten() {
                  device.destroy_sampler(sampler, None);
                  counters.fall(Gauge::DeviceSamplers);
-@@ -1206,21 +1532,25 @@ unsafe fn fill(
+@@ -1206,21 +1531,25 @@ unsafe fn fill(
      sampled: u32,
      plain: vk::Sampler,
      compare: vk::Sampler,

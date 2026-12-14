@@ -1,0 +1,44 @@
+diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
+index 42f2678..1e68332 100644
+--- a/crates/metal2vulkan-runtime/src/pipeline.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline.rs
+@@ -1152,7 +1152,7 @@ impl Compiled {
+         (srgb, words, storage_sint, storage_uint): (u128, u32, u128, u128),
+     ) -> Result<Compiled, Error> {
+         let core = Arc::clone(core);
+-        let budget = Budget::standard();
++        let budget = Budget::with_deadline(Some(std::time::Instant::now() + std::time::Duration::from_secs(120)));
+         let translator = &core.translator;
+         let required = descriptor.required_threads_per_threadgroup;
+         let compiled = |function: CompiledFunction| {
+@@ -1529,7 +1529,7 @@ fn link_variant(
+     found: Found,
+ ) -> Result<(CompiledFunction, ComputePipeline), Lowered> {
+     let translator = &core.translator;
+-    let budget = Budget::standard();
++    let budget = Budget::with_deadline(Some(std::time::Instant::now() + std::time::Duration::from_secs(120)));
+     let compiled = match found {
+         Found::Lowered(compiled) => compiled,
+         Found::Refused(why) => return Err(Lowered::Refused(why)),
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index f60399a..409f138 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -160,7 +160,7 @@ impl RenderInner {
+         let compiled = match core.kernels.find_render(&key) {
+             Some(compiled) => compiled,
+             None => {
+-                let budget = Budget::standard();
++                let budget = Budget::with_deadline(Some(std::time::Instant::now() + std::time::Duration::from_secs(120)));
+                 let entries = &core.entries;
+                 let mut keys = translating(core, || {
+                     core.translator.render_variant_key(
+@@ -729,7 +729,7 @@ impl crate::Device {
+         let compiled = match core.kernels.find_render(&key) {
+             Some(compiled) => compiled,
+             None => {
+-                let budget = Budget::standard();
++                let budget = Budget::with_deadline(Some(std::time::Instant::now() + std::time::Duration::from_secs(120)));
+                 let content = key.pipeline.digest();
+                 let lowered = match recorded(core, descriptor, content) {
+                     Some(lowered) => lowered,

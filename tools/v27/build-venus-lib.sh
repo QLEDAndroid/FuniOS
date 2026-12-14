@@ -1549,6 +1549,129 @@ vkr_dispatch_vkSignalSemaphore(struct vn_dispatch_context *dispatch,
     print("Patched vkr_queue.c for queue/semaphore diagnostics")
 PYEOF
 
+python3 - "$V/src/venus/vkr_image.c" <<'PYEOF'
+import sys
+from pathlib import Path
+
+p = Path(sys.argv[1])
+txt = p.read_text()
+if "oneios: vkr_image mem req zero/fallback" not in txt:
+    old1 = """static void
+vkr_dispatch_vkGetImageMemoryRequirements2(
+   UNUSED struct vn_dispatch_context *dispatch,
+   struct vn_command_vkGetImageMemoryRequirements2 *args)
+{
+   struct vkr_device *dev = vkr_device_from_handle(args->device);
+   struct vn_device_proc_table *vk = &dev->proc_table;
+
+   vn_replace_vkGetImageMemoryRequirements2_args_handle(args);
+   vk->GetImageMemoryRequirements2(args->device, args->pInfo, args->pMemoryRequirements);
+}"""
+    new1 = """/* oneios: vkr_image mem req zero/fallback */
+static inline void
+vkr_zero_mem_req2(VkMemoryRequirements2 *req)
+{
+   if (!req)
+      return;
+   memset(&req->memoryRequirements, 0, sizeof(req->memoryRequirements));
+   for (VkBaseOutStructure *next = (VkBaseOutStructure *)req->pNext; next; next = next->pNext) {
+      if (next->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS) {
+         VkMemoryDedicatedRequirements *ded = (VkMemoryDedicatedRequirements *)next;
+         ded->prefersDedicatedAllocation = VK_FALSE;
+         ded->requiresDedicatedAllocation = VK_FALSE;
+      }
+   }
+}
+
+static void
+vkr_dispatch_vkGetImageMemoryRequirements2(
+   UNUSED struct vn_dispatch_context *dispatch,
+   struct vn_command_vkGetImageMemoryRequirements2 *args)
+{
+   struct vkr_device *dev = vkr_device_from_handle(args->device);
+   struct vn_device_proc_table *vk = &dev->proc_table;
+
+   vn_replace_vkGetImageMemoryRequirements2_args_handle(args);
+   vkr_zero_mem_req2(args->pMemoryRequirements);
+   vk->GetImageMemoryRequirements2(args->device, args->pInfo, args->pMemoryRequirements);
+}"""
+
+    old2 = """static void
+vkr_dispatch_vkGetDeviceImageMemoryRequirements(
+   UNUSED struct vn_dispatch_context *ctx,
+   struct vn_command_vkGetDeviceImageMemoryRequirements *args)
+{
+   struct vkr_device *dev = vkr_device_from_handle(args->device);
+   struct vn_device_proc_table *vk = &dev->proc_table;
+
+   vn_replace_vkGetDeviceImageMemoryRequirements_args_handle(args);
+   vk->GetDeviceImageMemoryRequirements(args->device, args->pInfo,
+                                        args->pMemoryRequirements);
+}"""
+    new2 = """static void
+vkr_dispatch_vkGetDeviceImageMemoryRequirements(
+   UNUSED struct vn_dispatch_context *ctx,
+   struct vn_command_vkGetDeviceImageMemoryRequirements *args)
+{
+   struct vkr_device *dev = vkr_device_from_handle(args->device);
+   struct vn_device_proc_table *vk = &dev->proc_table;
+
+   vn_replace_vkGetDeviceImageMemoryRequirements_args_handle(args);
+   vkr_zero_mem_req2(args->pMemoryRequirements);
+   vk->GetDeviceImageMemoryRequirements(args->device, args->pInfo,
+                                        args->pMemoryRequirements);
+
+   const VkMemoryRequirements *mr = args->pMemoryRequirements ? &args->pMemoryRequirements->memoryRequirements : NULL;
+   const VkMemoryDedicatedRequirements *ded = args->pMemoryRequirements
+      ? vkr_find_struct(args->pMemoryRequirements->pNext, VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS)
+      : NULL;
+   bool suspect = !mr || mr->size == 0 || mr->memoryTypeBits == 0 || (ded && ded->requiresDedicatedAllocation != VK_FALSE);
+   if (suspect) {
+      static _Atomic uint32_t dimr_logs = 0;
+      bool log_it = atomic_fetch_add_explicit(&dimr_logs, 1, memory_order_relaxed) < 16;
+      const VkImageCreateInfo *ci = args->pInfo ? args->pInfo->pCreateInfo : NULL;
+      if (log_it) {
+         vkr_log("vkr_image: GetDeviceImageMemReq fmt=%d flags=0x%x usage=0x%x tiling=%d -> size=%llu align=%llu bits=0x%x reqDed=%u prefDed=%u",
+                 ci ? (int)ci->format : -1,
+                 ci ? (unsigned)ci->flags : 0,
+                 ci ? (unsigned)ci->usage : 0,
+                 ci ? (int)ci->tiling : -1,
+                 mr ? (unsigned long long)mr->size : 0ULL,
+                 mr ? (unsigned long long)mr->alignment : 0ULL,
+                 mr ? (unsigned)mr->memoryTypeBits : 0U,
+                 ded ? (unsigned)ded->requiresDedicatedAllocation : 0U,
+                 ded ? (unsigned)ded->prefersDedicatedAllocation : 0U);
+      }
+      if (ci && vk->CreateImage && vk->GetImageMemoryRequirements2 && vk->DestroyImage && args->pMemoryRequirements) {
+         VkImage tmp_img = VK_NULL_HANDLE;
+         if (vk->CreateImage(args->device, ci, NULL, &tmp_img) == VK_SUCCESS && tmp_img != VK_NULL_HANDLE) {
+            VkImageMemoryRequirementsInfo2 info2 = {
+               .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2,
+               .image = tmp_img,
+            };
+            vkr_zero_mem_req2(args->pMemoryRequirements);
+            vk->GetImageMemoryRequirements2(args->device, &info2, args->pMemoryRequirements);
+            vk->DestroyImage(args->device, tmp_img, NULL);
+            if (log_it) {
+               vkr_log("vkr_image: fallback GetImageMemReq2 -> size=%llu align=%llu bits=0x%x reqDed=%u prefDed=%u",
+                       (unsigned long long)args->pMemoryRequirements->memoryRequirements.size,
+                       (unsigned long long)args->pMemoryRequirements->memoryRequirements.alignment,
+                       (unsigned)args->pMemoryRequirements->memoryRequirements.memoryTypeBits,
+                       ded ? (unsigned)ded->requiresDedicatedAllocation : 0U,
+                       ded ? (unsigned)ded->prefersDedicatedAllocation : 0U);
+            }
+         }
+      }
+   }
+}"""
+
+    assert old1 in txt, "vkr_image.c GetImageMemoryRequirements2 block not found"
+    assert old2 in txt, "vkr_image.c GetDeviceImageMemoryRequirements block not found"
+    txt = txt.replace(old1, new1, 1).replace(old2, new2, 1)
+    p.write_text(txt)
+    print("Patched vkr_image.c for mem req zeroing + fallback diagnostics")
+PYEOF
+
 SRCS=(  "$OUT/os_misc_android.c"
   "$V"/src/venus/vkr_*.c
   "$V/src/virgl_context.c"

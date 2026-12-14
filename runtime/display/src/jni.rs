@@ -105,8 +105,6 @@ struct ARect {
 extern "C" {
     fn ANativeWindow_fromSurface(env: Env, surface: Jobject) -> *mut ANativeWindow;
     fn ANativeWindow_release(window: *mut ANativeWindow);
-    fn ANativeWindow_getWidth(window: *mut ANativeWindow) -> i32;
-    fn ANativeWindow_getHeight(window: *mut ANativeWindow) -> i32;
     fn ANativeWindow_setBuffersGeometry(window: *mut ANativeWindow, width: i32, height: i32, format: i32) -> i32;
     fn ANativeWindow_lock(window: *mut ANativeWindow, buffer: *mut ANativeWindowBuffer, dirty: *mut ARect) -> i32;
     fn ANativeWindow_unlockAndPost(window: *mut ANativeWindow) -> i32;
@@ -237,6 +235,8 @@ struct Context {
     direct: Direct,
     /// The refresh rate the Java half asked for (nHello): the write-only child's frame rate vote.
     hz: i32,
+    panel_w: u32,
+    panel_h: u32,
 }
 
 /// The handle's context.
@@ -254,7 +254,7 @@ pub extern "C" fn Java_OneiOSDisplay_nOpen(env: Env, _type: Jobject, socket_path
     let Some(path) = java_string(env, socket_path) else { return 0 };
     let path = PathBuf::from(std::ffi::OsStr::from_bytes(&path));
     match xhd::connect(&path, wait_ms, &stopping) {
-        Ok(fd) => Box::into_raw(Box::new(Context { fd, frame: None, direct: Direct::new(), hz: 0 })) as usize as Jlong,
+        Ok(fd) => Box::into_raw(Box::new(Context { fd, frame: None, direct: Direct::new(), hz: 0, panel_w: 0, panel_h: 0 })) as usize as Jlong,
         Err(e) => {
             let why = if stopping() { "stopped while waiting".to_string() } else { e.to_string() };
             eprintln!("oneios-display: {}: {why}", path.display());
@@ -278,6 +278,8 @@ pub extern "C" fn Java_OneiOSDisplay_nHello(
     let c = unsafe { context(handle) };
     let flags = if direct != 0 { PANEL_DIRECT } else { 0 };
     c.hz = hz;
+    c.panel_w = width.max(0) as u32;
+    c.panel_h = height.max(0) as u32;
     if let Err(e) = xhd::send_panel(c.fd.as_fd(), width as u32, height as u32, hz as u32, flags) {
         eprintln!("oneios-display: the panel's mode could not be sent: {e}");
     }
@@ -494,6 +496,8 @@ struct Ahb {
     buffers: [*mut AHardwareBuffer; xhd::present::SLOTS],
     buf_w: u32,
     buf_h: u32,
+    dst_w: u32,
+    dst_h: u32,
     hz: i32,
 }
 
@@ -503,7 +507,7 @@ unsafe impl Send for Ahb {}
 
 impl Ahb {
     /// window: the layer's (owned by its Window, which outlives this: both are in nRun's Present, the window last).
-    fn new(window: *mut ANativeWindow, hz: i32, parent: *mut ASurfaceControl) -> Ahb {
+    fn new(window: *mut ANativeWindow, hz: i32, parent: *mut ASurfaceControl, dst_w: u32, dst_h: u32) -> Ahb {
         Ahb {
             window,
             parent,
@@ -511,6 +515,8 @@ impl Ahb {
             buffers: [std::ptr::null_mut(); xhd::present::SLOTS],
             buf_w: 0,
             buf_h: 0,
+            dst_w,
+            dst_h,
             hz,
         }
     }
@@ -621,12 +627,11 @@ impl xhd::present::Backend for Ahb {
                 if self.hz > 0 {
                     ASurfaceTransaction_setFrameRate(t, self.sc, self.hz as f32, 0);
                 }
-                let dst_w = ANativeWindow_getWidth(self.window);
-                let dst_h = ANativeWindow_getHeight(self.window);
-                if dst_w > 0 && dst_h > 0 && (self.buf_w as i32 != dst_w || self.buf_h as i32 != dst_h) {
+                if self.dst_w > 0 && self.dst_h > 0 && (self.buf_w != self.dst_w || self.buf_h != self.dst_h) {
                     let src = ARect { left: 0, top: 0, right: self.buf_w as i32, bottom: self.buf_h as i32 };
-                    let dst = ARect { left: 0, top: 0, right: dst_w, bottom: dst_h };
+                    let dst = ARect { left: 0, top: 0, right: self.dst_w as i32, bottom: self.dst_h as i32 };
                     ASurfaceTransaction_setGeometry(t, self.sc, &src, &dst, 0);
+                    eprintln!("oneios-display: display-present=ahb: setGeometry {}x{} -> {}x{}", self.buf_w, self.buf_h, self.dst_w, self.dst_h);
                 }
             }
             ASurfaceTransaction_setOnComplete(t, context, completed);
@@ -730,7 +735,8 @@ pub extern "C" fn Java_OneiOSDisplay_nRun(
     let env_jni = env;
     let env = std::env::var(xhd::present::ENV).ok();
     let parent = surface_control_from_java(env_jni, layer);
-    let present = xhd::present::Present::new(window, Ahb::new(raw, c.hz, parent), f.format, env);
+    let fit = xhd::fit(f.width, f.height, c.panel_w, c.panel_h);
+    let present = xhd::present::Present::new(window, Ahb::new(raw, c.hz, parent, fit.w, fit.h), f.format, env);
     let end = run::run(c.fd.as_fd(), f, &mut c.direct, &present, format, dataspace, ready, signal_fd, &stopping);
     drop(present); // the child hidden and let go, then the window
     end as Jint

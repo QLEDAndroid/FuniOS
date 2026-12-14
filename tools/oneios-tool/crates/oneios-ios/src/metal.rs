@@ -1323,7 +1323,7 @@ fn frontend_camera_edits() -> Vec<(&'static str, String, &'static str)> {
             ),
             concat!(
                 " NSString *warnings=nil,*failure=nil;\n",
-                " NSData *metallib=compileMetalSource(source,compileArgumentsWith(options,0,true),&warnings,&failure);\n",
+                " NSData *metallib=compileMetalSource(source,compileArguments(options),&warnings,&failure);\n",
                 " if(!metallib) {\n",
                 "  NSString *w2=nil,*f2=nil;\n",
                 "  metallib=compileMetalSource(source,compileArgumentsWith(options,0,false),&w2,&f2);\n",

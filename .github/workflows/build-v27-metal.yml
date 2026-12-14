@@ -110,8 +110,9 @@ jobs:
               "https://github.com/mamba-org/micromamba-releases/releases/latest/download/micromamba-osx-64"
             chmod +x "$MM"
             LLVM_DIR="$RUNNER_TEMP/llvm-23"
-            "$MM" create -y -r "$RUNNER_TEMP/mamba" -p "$LLVM_DIR" -c conda-forge llvm-tools=23.1.7
+            "$MM" create -y -r "$RUNNER_TEMP/mamba" -p "$LLVM_DIR" -c conda-forge llvm-tools=23.1.7 shaderc glslang spirv-tools
             echo "$LLVM_DIR/bin" >> "$GITHUB_PATH"
+            "$LLVM_DIR/bin/glslc" --version
             "$LLVM_DIR/bin/llvm-as" --version
           fi
 

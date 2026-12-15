@@ -1,0 +1,73 @@
+# Host profile for OneiOS on Vivo V27 5G (MediaTek Dimensity 7200 / MT6886).
+# All [F] entries verified live on V2231 (PD2269F_EX) via 4-layer hardware RE (2026-12-14).
+
+[host]
+label = "Vivo V27 5G"
+model_prefix = "V2231"
+codename = "PD2269F_EX"
+soc = "MT6886"
+platform = "mt6886"
+form = "bar"
+
+[cpu]
+topology = "6+2 ARMv9-A (no /dev/kvm; native EL0 execution)"
+little = "6x Cortex-A510 (0xd46, policy0, cap=236, 480-2000 MHz)"
+big = "2x Cortex-A715 (0xd4d, policy6, cap=1024, 400-2800 MHz)"
+features = "paca pacg bti sve sve2 i8mm bf16 atomics"
+governor = "sugov_ext (available: sugov_ext conservative powersave performance schedutil)"
+p_core_mask = "0x188 (stock; never 0x3c8 on 6+2)"
+
+[firmware]
+os = "Android 15 / FuntouchOS 15"
+kernel = "5.15.178-android13-8-00009-g18a89f1307e2-ab13471816, 4 KiB pages"
+root = "ReSukiSU temporary root (locked bootloader, zero flash writes)"
+
+[memory]
+ram_total_mib = 7422
+zram_gib = 6
+zram_comp = "lz4"
+lpddr5_devfreq = "/sys/class/devfreq/mtk-dvfsrc-devfreq (800-4266 MHz)"
+
+[gpu]
+chip_name = "Mali-G610 MC4 (Valhall Gen 3, r38p1)"
+device = "/dev/mali0"
+path = "virtio-gpu Venus -> /dev/dma_heap/system -> Vulkan 1.3.219"
+opp_range = "OPP 00 (1010 MHz, 639 mW) .. OPP 36 (360 MHz, 162 mW)"
+missing_vk = "shaderInt64, nullDescriptor, robustness2, lineRasterization"
+irqs = "151, 152, 153 pinned to CPU0"
+
+[display]
+native_resolution = "1080x2400"
+density = 440
+refresh_hz = "60 / 120 (MTKDEV HWC display 0)"
+oneios_display = "oneios-display + surfaceflinger layer (display-present=ahb)"
+
+[input]
+touch = "vivo_ts (event6), vivo_ts_pen (event5), vivo_ts_fp (event4)"
+keys = "mtk-kpd (event0), mtk-pmic-keys (event1)"
+
+[switch]
+stage = "/data/local/tmp/oneios"
+host_focus_tool = "tools/v27/v27-focus.sh"
+[battery]
+supply = "/sys/class/power_supply/battery (design=4500mAh, cycle_count, current_now inverted)"
+fuel_gauge = "/sys/class/power_supply/mtk_battery (real FCC charge_full)"
+cms = "/sys/class/cms_class (FlashCharge telemetry + disable_charge/keep_soc bypass)"
+
+[audio]
+card = "mt6886-mt6368 (48kHz PCM_32_BIT stereo primary, aaudio.mmap_policy=2)"
+mic = "DSP_Capture_Ul1 (00-63)"
+
+[camera]
+rear_main = "id=0, 4096x3072, 5.56mm, rot=90"
+front = "id=1, 4080x3060, 3.64mm, rot=270"
+rear_macro = "id=2, 1600x1200, 2.02mm, rot=90"
+rear_ultrawide = "id=3, 3264x2448, 1.65mm, rot=90"
+
+[sensors]
+imu = "icm42631 (accel + gyro)"
+mag = "mmc5603"
+als_prox = "stk33737"
+haptics = "/sys/class/leds/vibrator (odm:regulator_vibrator)"
+wifi = "gen4m_6886 (wlan0)"
+modem = "MOLY.NR16.R1 (ccmni0..20)"

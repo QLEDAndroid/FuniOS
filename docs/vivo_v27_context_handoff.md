@@ -1,8 +1,8 @@
 # Vivo V27 5G (`V2231`) — iOS 27.0.1 (`24A446`) Project Handoff
 
-**Last updated:** `2026-12-15` (Verified `fe95685` + `0038` `18fbfe8` + `ram-view=6144M` + `792x1760 @2x` live boot, screenshots, and 4s swipe check on `10DD6F0C9T0010U`)  
-**Latest Checkpoint:** Live `--ram 1792M` + `ram-view=6144M` (`kern.compressor_pool_multiplier=4`) boot with `fe95685` (`oneios-display` AHB fit scaling + `vkr_image` mem req fallback) and `18fbfe8` (`0038` 120s shader budget) reached Lock Screen, Home Screen Page 1/2 (`792x1760 @2x` -> `1080x2400`, `oneios-icons-generation=9`), and Liquid Glass Control Center under Mali `coarse_demand` + GED boost `36` with `HeapTexture=0`, `budget_exceeded=0`, `GPU_REFUSAL=0`, `refusals +0`, and `fence timeouts +0` across 7 GPU clients; 4s swipe test ran `8.2–10.2` guest frames/s (`0` dropped HID reports, `MemAvailable 704–1492 MiB`, SoC `58.3–61.4 C`). Note: keep `xnuhost-ios27.conf` `boot-args` trimmed under `1023` bytes so `ram-view` and subsystem appends fit without `no room` errors (`cameracaptured` `owner-hide-vmm` still needed ~10 bytes more room).  
-**Related:** [Status](vivo-v27.md) · [Architecture Audit](vivo-v27-audit.md) · [Changelog](../CHANGELOG.md)
+**Last updated:** `2026-12-15` (Verified `70b879c` / `49438923791` Mali-G610 `metal2vulkan-rt` + `NativeMetal` fixes on `10DD6F0C9T0010U`)  
+**Latest Checkpoint:** Live `--ram 1792M` + `ram-view=2304M` (`792x1760 @2x`, `oneios-icons-generation=10`) boot with `49438923791` (`0039` `VK_ARM_rasterization_order_attachment_access`, `0040` `512 KiB` `MODULE_BYTES`, `abi/` `2 -> 4` MSAA promotion, `metal.rs` `newLibraryWithSource:` fallback, `v27-focus.sh` `heads_up_notifications_enabled 0/1`) booted with `MemAvailable ~1.19–1.75 GiB`, Mali `coarse_demand` + GED boost `36`, zero `problem` / `HeapTexture` / `budget_exceeded` / `GPU_REFUSAL` / `oneios-msl-fail` errors, refreshed Home Page 1/2 icons, and `7.8–9.9` guest frames/s during swipe.  
+**Related:** [Status](vivo-v27.md) · [Hardware RE](vivo-v27-hardware-re.md) · [Architecture Audit](vivo-v27-audit.md) · [Changelog](../CHANGELOG.md)
 
 ---
 

@@ -6,7 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+- **Mali-G610 `metal2vulkan-rt` + `NativeMetal` Fixes (`70b879c`, CI `49438923791`):**
+  - Added `userland/metal/rt/patches/0039-arm-rasterization-order-attachment-access.patch` so `floor.rs` enables `VK_ARM_rasterization_order_attachment_access` alongside `VK_EXT_rasterization_order_attachment_access`.
+  - Added `userland/metal/rt/patches/0040-mali-blob-module-bytes.patch` raising `MODULE_BYTES` from `64 KiB` to `512 KiB` for `MercuryPosterExtension`'s `196608` B Flocon ramp tables.
+  - Added `supported_samples` (`2 -> 4` MSAA promotion on Mali `0x1d`) across `userland/metal/rt/bridge/src/abi/{mod.rs, texture.rs, shader.rs, command.rs}` while preserving `asked_samples` in `nmb_texture_describe`.
+  - Updated `tools/oneios-tool/crates/oneios-ios/src/metal.rs` (`compileArgumentsWith` + `newLibraryWithSource:`) to check `m2v-msl` writability and retry cacheless / MSL `3.2` / `4.0` for `SBRendererService`.
+  - Updated `tools/v27/v27-focus.sh` to suppress Android heads-up notifications (`heads_up_notifications_enabled 0/1`) without enabling DND (`STREAM_MUSIC` safe).
+
 ### Verified
+- **Live `70b879c` (`49438923791`) Boot & 4s Swipe Check (`10DD6F0C9T0010U`):**
+  - Booted at `792x1760 @2x`, `ram=1792M`, `ram-view=2304M`, `oneios-icons-generation=10`, `heads_up=0`, Mali `coarse_demand` + GED boost `36` (`MemAvailable ~1.19–1.75 GiB`), with zero `problem`, `HeapTexture`, `budget_exceeded`, `GPU_REFUSAL`, or `oneios-msl-fail` errors, refreshed Home Page 1/2 icons, and `7.8–9.9` guest frames/s during swipe.
 - **Live `fe95685` + `0038` (`18fbfe8`) + `ram-view=6144M` + `792x1760 @2x` Boot & 4s Swipe Check (`10DD6F0C9T0010U`):**
   - **Config & `boot-args` budget:** Verified `width=792`, `height=1760`, `scale=2` (`396x880 pt`, ~46% fewer pixels than `1080x2400`), `artwork-subtype=2556`, `corner-radius=39`, `ram=1792M`, `ram-view=6144M` (`kern.compressor_pool_multiplier=4`), `oneios-cpufreq-classes=0x188`, `thermal-cap-uclamp-max=576`, `hw-backend-backlight=treble`, `oneios-icons-generation=9`, `ONEIOS_AUDIO_TARGET_MS=50`, Mali `coarse_demand`, and GED boost `36`. Trimmed already-disabled `oneios-disable-jobs-add` entries and redundant `oneios-gpu-metal=1` from `/data/local/tmp/oneios/config/xnuhost-ios27.conf` so `ram-view`, `timebase`, `display`, `wifi`, `audio`, and `encoder` fit inside the 1023-byte `boot-args` limit (`cameracaptured` `owner-hide-vmm` still short on space).
   - **Zero Mali `0038` / Venus `fe95685` Refusals:** Across the full boot and swipe check (`~660 s`), confirmed `HeapTexture=0`, `budget_exceeded=0`, `GPU_REFUSAL=0`, `refusals +0`, and `fence timeouts +0` across 7 concurrent GPU clients (`backboardd 52+42 MiB`, `SpringBoard 12+0 MiB`, `WidgetRenderer_ 8+2 MiB`, `PosterBoard 8+0 MiB`, `iconservicesage 6+0 MiB`, `MercuryPosterEx 2+0 MiB`, `SBRendererServi 2+0 MiB`); non-fatal `SBRendererServic` `newLibraryWithSour...` shader log (`problem1..3`) and transient background daemon corpse restarts (`iconservicesagent`, `passd`, `lsd`) still occurred.

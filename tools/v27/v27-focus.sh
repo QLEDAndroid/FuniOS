@@ -38,10 +38,14 @@ case "$MODE" in
     cmd media_session volume --stream 3 --set 15 >/dev/null 2>&1
 
     # 7. Cap display to 60 Hz to match OneiOS guest vsync and cut HWC/panel heat,
-    #    and suppress heads-up notifications without enabling DND (FuntouchOS 15 hard-mutes STREAM_MUSIC under DND).
+    #    and suppress heads-up/ring/notification audio without enabling DND (FuntouchOS 15 hard-mutes STREAM_MUSIC under DND).
     settings put system peak_refresh_rate 60.0 >/dev/null 2>&1
     settings put system min_refresh_rate 60.0 >/dev/null 2>&1
     settings put global heads_up_notifications_enabled 0 >/dev/null 2>&1
+    settings put global mode_ringer 0 >/dev/null 2>&1
+    cmd media_session volume --stream 5 --set 0 >/dev/null 2>&1
+    cmd media_session volume --stream 2 --set 0 >/dev/null 2>&1
+    cmd media_session volume --stream 3 --set 15 >/dev/null 2>&1
 
     MEM=$(grep MemAvailable /proc/meminfo | awk '{print $2}')
     echo "[v27-focus] ON (v5). MemAvailable: ${MEM} kB | HostVol: 15/15 (saved=${CUR_VOL:-?}) | Thermal: policy_03"
@@ -74,7 +78,7 @@ case "$MODE" in
     fi
     settings put system peak_refresh_rate 120.0 >/dev/null 2>&1
     settings put system min_refresh_rate 60.0 >/dev/null 2>&1
-    settings put global zen_mode 0 >/dev/null 2>&1
+    settings put global mode_ringer 2 >/dev/null 2>&1
     settings put global heads_up_notifications_enabled 1 >/dev/null 2>&1
     echo "[v27-focus] OFF. Stock host + thermal + volume restored."
     ;;

@@ -1,0 +1,52 @@
+# Fallback to stripping a leading '_' in Library::function when exact lookup misses (fixes iconservicesagent _asgDownH/_asgDownV EntryNotFound).
+diff --git a/crates/metal2vulkan/src/library/function.rs b/crates/metal2vulkan/src/library/function.rs
+index a0c3321..763ac56 100644
+--- a/crates/metal2vulkan/src/library/function.rs
++++ b/crates/metal2vulkan/src/library/function.rs
+@@ -197,19 +197,34 @@ impl Library {
+     /// The function named `name` (`newFunctionWithName:`). No match is
+     /// `InvalidDescriptor(EntryNotFound)`; more than one is `InvalidDescriptor(AmbiguousEntry)`.
+     pub fn function(&self, name: &str) -> Result<Function, Error> {
+-        let mut found = (0u32..)
+-            .zip(&self.0.functions)
+-            .filter(|(_, f)| f.name == name);
+-        match (found.next(), found.next()) {
+-            (Some((index, _)), None) => Ok(Function {
+-                library: self.clone(),
+-                index,
+-            }),
+-            (Some(_), Some(_)) => Err(Error::InvalidDescriptor(DescriptorError::AmbiguousEntry {
+-                requested: DiagName::new(name),
+-            })),
+-            (None, _) => Err(self.not_found(DiagName::new(name))),
++        let lookup = |target: &str| {
++            let mut found = (0u32..)
++                .zip(&self.0.functions)
++                .filter(|(_, f)| f.name == target);
++            match (found.next(), found.next()) {
++                (Some((index, _)), None) => Ok(Some(Function {
++                    library: self.clone(),
++                    index,
++                })),
++                (Some(_), Some(_)) => Err(Error::InvalidDescriptor(
++                    DescriptorError::AmbiguousEntry {
++                        requested: DiagName::new(name),
++                    },
++                )),
++                (None, _) => Ok(None),
++            }
++        };
++        if let Some(func) = lookup(name)? {
++            return Ok(func);
++        }
++        // CoreImage / IconRendering callers (e.g. `_asgDownH`, `_asgDownV`) may request a
++        // leading-underscore C symbol name against a metallib whose NAME tag omits `_`.
++        if let Some(stripped) = name.strip_prefix('_') {
++            if let Some(func) = lookup(stripped)? {
++                return Ok(func);
++            }
+         }
++        Err(self.not_found(DiagName::new(name)))
+     }
+ 
+     /// The function at `index` in the table.

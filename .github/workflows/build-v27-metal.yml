@@ -6,7 +6,7 @@ on:
       runner:
         description: macOS runner pool
         type: choice
-        default: macos-26
+        default: macos-15
         options:
           - macos-15-intel
           - macos-26-intel
@@ -27,7 +27,7 @@ permissions:
 
 jobs:
   build-v27-mali-metal:
-    runs-on: ${{ inputs.runner || 'macos-26' }}
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
@@ -67,6 +67,32 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('tools/oneios-tool/Cargo.lock', 'userland/metal/rt/bridge/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-cargo-
+
+      - name: Cache sccache
+        if: steps.tool-cache.outputs.cache-hit != 'true' || steps.metal-cache.outputs.cache-hit != 'true' || inputs.force_full_metal
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/sccache
+          key: ${{ runner.os }}-${{ runner.arch }}-sccache-${{ github.run_id }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-sccache-
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/ccache
+          key: ${{ runner.os }}-${{ runner.arch }}-ccache-${{ github.run_id }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-ccache-
+
+      - name: Install ccache and sccache
+        run: |
+          set -euo pipefail
+          brew install ccache sccache
+          echo "$(brew --prefix ccache)/libexec" >> "$GITHUB_PATH"
+          echo "CCACHE_DIR=$HOME/Library/Caches/ccache" >> "$GITHUB_ENV"
+          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+          echo "SCCACHE_DIR=$HOME/Library/Caches/sccache" >> "$GITHUB_ENV"
 
       - name: Select Xcode and iPhoneOS SDK
         run: |

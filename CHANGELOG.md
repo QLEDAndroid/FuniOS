@@ -7,6 +7,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Fixed
+- **`metal2vulkan-rt` (`0041`), `build-v27-metal.yml` ARM64 + `sccache`/`ccache`, & `v27-focus.sh` Notification Silence:**
+  - Added `userland/metal/rt/patches/0041-library-function-strip-leading-underscore.patch` (`Library::function` in `crates/metal2vulkan/src/library/function.rs`) to fall back to `name.strip_prefix('_')` when exact lookup misses, fixing `iconservicesagent` `EntryNotFound { requested: "_asgDownH" / "_asgDownV", available: 233 }` CPU spin.
+  - Updated `.github/workflows/build-v27-metal.yml` to default to `macos-15` (ARM64) and added `sccache` (`RUSTC_WRAPPER=sccache`) + `ccache` (`PATH` prepended) with `actions/cache@v4` prefix restore-keys.
+  - Updated `tools/v27/v27-focus.sh` `on` to set `mode_ringer 0` and silence streams `5` & `2` (`0`) with stream `3` at `15` (without touching `zen_mode`), and `off` to restore `mode_ringer 2`.
+
 - **Mali-G610 `metal2vulkan-rt` + `NativeMetal` Fixes (`70b879c`, CI `49438923791`):**
   - Added `userland/metal/rt/patches/0039-arm-rasterization-order-attachment-access.patch` so `floor.rs` enables `VK_ARM_rasterization_order_attachment_access` alongside `VK_EXT_rasterization_order_attachment_access`.
   - Added `userland/metal/rt/patches/0040-mali-blob-module-bytes.patch` raising `MODULE_BYTES` from `64 KiB` to `512 KiB` for `MercuryPosterExtension`'s `196608` B Flocon ramp tables.

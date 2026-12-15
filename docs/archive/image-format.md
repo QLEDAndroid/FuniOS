@@ -14,10 +14,10 @@ Nothing of the set is in git or in a release: it is Apple's software. A release 
 owner fetches from Apple and builds.
 
 ```sh
-oneios-tool build fetch --list 'profiles/ios-27.0.1-iPhone18,2.toml'      # compare the profile with Apple's file, about 1 MiB
-scripts/bg.sh fetch oneios-tool build fetch 'profiles/ios-27.0.1-iPhone18,2.toml'    # 10.6 GiB -> inputs/24A446/
-scripts/bg.sh image oneios-tool build image 'profiles/ios-27.0.1-iPhone18,2.toml' --repo . --no-fetch --pack --kernel-kc out/kernel/24A446/kernel.kc  # -> out/image/24A446/ and the .tar.zst (hosted xnuhost default)
-oneios-tool image verify out/image/OneiOS_iOS27.0.1_24A446_iPhone18-2.tar.zst
+oneios-tool build fetch --list 'profiles/ios-27.2.1-iPhone18,2.toml'      # compare the profile with Apple's file, about 1 MiB
+scripts/bg.sh fetch oneios-tool build fetch 'profiles/ios-27.2.1-iPhone18,2.toml'    # 10.91 GiB -> inputs/24B156/
+scripts/bg.sh image oneios-tool build image 'profiles/ios-27.2.1-iPhone18,2.toml' --repo . --no-fetch --pack --kernel-kc out/kernel/24B156/kernel.kc  # -> out/image/24B156/ and the .tar.zst (hosted xnuhost default; 24A446's profile and paths for the other build)
+oneios-tool image verify out/image/OneiOS_iOS27.2.1_24B156_iPhone18-2.tar.zst
 ```
 
 For unlocked Android devices using the opt-in native-EL1 VM + Project Treble path (`/dev/kvm` primary, `/dev/gunyah`
@@ -151,8 +151,8 @@ Pins read on 2026-11-20 from the ZIP directory and BuildManifest (`image check-i
 2026-11-25); the SystemOS image's `sha256` and `plain_sha256` from a fetch and `aea-decrypt` on the build laptop
 (2026-11-25, 3 min); the OS image's are not pinned yet (not fetched: it needs about 20 GiB of room at once, the
 encrypted file beside the plain image). The decoded kernelcache is 78,512,128 bytes, SHA-256 `f6f31ac4...e9a5939`,
-`xnu-13432.42.3~28` (24A446's is `xnu-13432.2.10~2`: the same XNU branch). 24A446 stays the default profile until a
-phone boot of 24B156 passes.
+`xnu-13432.42.3~28` (24A446's is `xnu-13432.2.10~2`: the same XNU branch). Since v0.1.73 24B156 is the
+default profile; 24A446 remains as the other shipped build.
 
 | Role | Member | Bytes |
 | --- | --- | --- |
@@ -364,6 +364,15 @@ test-boot step). Offline verification afterwards: `corefp deps --check` on the s
 the audit artifact of the selector mapping, no FairPlay DRM key operations are claimed (no Apple
 device key/SE), and the acceptance proxy after a staged boot is `oneios-tool corefp boot LOG`.
 
+**On the phone, onto an already-staged set (2026-12-10).** The same kit reaches a set that is already on the
+phone, from the **installed Apple Music package** itself, no PC or download: `oneios-tool image corefp-place
+--stage STAGE --out DIR [--apk FILE]... | [--libs DIR]` writes the .so set, the record and the set's manifest
+into an empty `DIR` only, and the app's root verb (`oneios_root.sh corefp-place APK`, the iOS 27 menu's "Put
+Apple Music's FairPlay kit into the image") checks every file line and moves it into `image/overlay/userland/corefp/`,
+rewriting `image.sha256`, `image.ids` and `manifest.json` atomically. The `@@COREFP file:` / `@@COREFP placed:`
+lines are root's interface; a package with no `libCoreFP.so` says `none` and leaves the set as it was.
+[corefp.md](corefp.md) has it, and what the boot must show.
+
 CDHashes in `overlay/userland/owner-trust.json`. The build says where its plug-in came from in one line, `Metal
 plug-in: ...`, and in its `ok` event's `metal` field:
 
@@ -383,6 +392,29 @@ release packs the plug-in also as the runtime's boot addon (`kernel/gpuaddon`, `
 hands it to the kernel when the set has no `kernel.kc.gpuaddon` of its own and the plug-in's `oneios-target` names the
 set's build, with its CDHashes in that boot's trust cache; the set's files are not changed ([gpu.md](gpu.md), "A
 runtime update brings its plug-in"). A set's own add-on (`oneios-tool phone addon`) still wins.
+
+`kernel.kc.gpuaddon` is the set's own boot add-on and is not listed in `manifest.json` (oneios-phone `SIDECARS`):
+xnuhost reads it beside the kernel and it wins over the runtime's `kernel/gpuaddon`. A set that has one never
+receives the runtime's add-on at boot, so `oneios-tool image addon-merge --stage STAGE --out DIR` (on the phone)
+merges the runtime's add-on into it: every member the sidecar lacks is added, the sidecar's own members keep
+their order, and a member both hold differently is refused by name. The merged add-on's CDHashes go into
+`overlay/userland/owner-trust.json` (sorted, each once, every other key kept) and that file's `manifest.json`
+entry gets its new size and SHA-256.
+
+### Is it applied? (`image patches`)
+
+`oneios-tool image patches [--stage DIR]` reads a staged set and says, one line per item, whether each FairPlay /
+Apple ID / SAPD piece is `applied`, `missing` or `unknown`: the kernel image's boot-arg literals
+(`oneios-fairplay`, `oneios-service-addon`, `oneios-sapd-inject`, `oneios-appleid-compat`), the boot add-on in
+play (the set's own `kernel.kc.gpuaddon`, else the staged runtime's `kernel/<build>/gpuaddon` or
+`kernel/gpuaddon`, which xnuhost refuses without its `.cdhashes` list or when a plug-in's `oneios-target` names
+another build), the four compatibility shims and their CDHashes in `overlay/userland/owner-trust.json`, the sapd
+service files, the Mescal/store libraries, the four Apple asset files, the `overlay/userland/corefp/` entries of
+`manifest.json`, any kill-switch in `config/xnuhost.conf` (or the legacy `image/overlay/userland/xnuhost.conf`)
+and the newest session log's `oneios-fairplay:` / `oneios-service-addon:` / `OneiOS sapd-inject:` lines. It
+writes nothing and uses no network; the lines are `@@PATCH <id> <state> <detail>` and
+`@@PATCHES done: N items, A applied, M missing, U unknown` (exit 1 with `@@PATCHES error: WHY` for an unreadable
+stage, exit 3 for a wrong command line).
 
 `oneios-tool image tweaks hook` also reads `ONEIOS_OS_IMAGE`: the OS volume's raw image, read with the tool's own
 APFS reader instead of the mounted `ONEIOS_OS_ROOT` (the phone mounts nothing; the same seed). The hooks read only

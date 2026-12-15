@@ -32,13 +32,15 @@ struct FakeState {
     direct: bool,
     refuse: bool,
     posts: u32,
-    post_entries: Vec<Entry>,
+    post_entries: BlobEntries,
     post_offset: u64,
     post_stride: u32,
     post_size: (u32, u32),
     post_rect: [u32; 4],
     post_seq: u64,
     post_done: Option<Done>,
+    post_inline: bool,
+    post_sync: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
     /// the DRM back end's next buffer (16 pixels a row), when the display has one: scanout_write writes it
     kms: Option<Box<[u8]>>,
     kms_damage: [u32; 4],
@@ -97,7 +99,7 @@ impl Board for FakeBoard {
     }
     fn post(
         &self,
-        e: &[Entry],
+        e: &BlobEntries,
         offset: u64,
         stride: u32,
         width: u32,
@@ -110,11 +112,20 @@ impl Board for FakeBoard {
         if s.refuse {
             return false;
         }
-        s.post_entries = e.iter().take(4).copied().collect();
+        s.post_entries = e.clone();
         (s.post_offset, s.post_stride, s.post_size, s.post_rect, s.post_seq) =
             (offset, stride, (width, height), r, seq);
         s.post_done = Some(done.clone());
         s.posts += 1;
+        let (sync, inline) = (s.post_sync.take(), s.post_inline);
+        drop(s);
+        if let Some((started, resume)) = sync {
+            started.send(()).unwrap();
+            resume.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+        }
+        if inline {
+            done(seq);
+        }
         true
     }
     fn guest_frame(&self, lit: bool) -> bool {
@@ -409,6 +420,8 @@ static BLOB_HELD: AtomicI32 = AtomicI32::new(0);
 /// The blob held in the fake now (0: none).
 static BLOB_IN: AtomicU64 = AtomicU64::new(0);
 
+type PreparationSync = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+
 #[derive(Default)]
 struct Fake {
     st: Mutex<FakeGpu>,
@@ -416,6 +429,8 @@ struct Fake {
     /// Per-instance blob hold bitmask (for `blob_id == 0x5205 | 0x5206`), isolated across parallel tests.
     hold: AtomicI32,
     in_blob: AtomicU64,
+    preparation_sync: Mutex<Option<PreparationSync>>,
+    prepared_commits: AtomicU64,
 }
 
 impl Fake {
@@ -523,6 +538,26 @@ impl Gpu3d for Arc<Fake> {
             s.host_blob.push(res);
         }
         Ok(())
+    }
+    fn prepare_guest_blob(&self, _entries: &[Entry]) -> Option<Vec<Chunk>> {
+        let (started, resume) = self.preparation_sync.lock().unwrap().take()?;
+        started.send(()).ok()?;
+        resume.recv_timeout(std::time::Duration::from_secs(2)).ok()?;
+        Some(Vec::new())
+    }
+    fn commit_guest_blob(
+        &self,
+        ctx: u32,
+        res: u32,
+        mem: u32,
+        flags: u32,
+        blob_id: u64,
+        size: u64,
+        entries: &[Entry],
+        _chunks: Vec<Chunk>,
+    ) -> Result<(), Errno> {
+        self.prepared_commits.fetch_add(1, Ordering::Relaxed);
+        self.create_blob(ctx, res, mem, flags, blob_id, size, entries)
     }
     fn map_blob(&self, res: u32) -> Result<(u64, u32), Errno> {
         let s = self.st();
@@ -869,11 +904,13 @@ fn three_d() {
         assert!(s.post_size == (8, 4) && s.post_rect == [0, 1, 8, 3]);
     }
     let first_seq = board.st().post_seq;
+    let first_entries = board.st().post_entries.clone();
     g.clear();
     for (i, v) in [(0, 0x104), (8, 8), (9, 4), (10, 20)] {
         g.cmd(i, v);
     }
     assert!(g.g(12, 0, 24) == 0 && board.st().posts == 2 && board.st().post_seq == first_seq + 1); // a second, held too
+    assert!(Arc::ptr_eq(&board.st().post_entries, &first_entries));
     assert!(board.st().ready_count == 3 && board.st().last_lit); // lit in the guest's pages
     board.st().frame_answer = true;
     let done = board.st().post_done.clone().unwrap();
@@ -1072,7 +1109,7 @@ fn three_d() {
     for i in 0..4000 {
         for w in 0..40 {
             let r = rnd.next();
-            g.cmd(w, if r % 7 != 0 { rnd.next() % 24 } else { r << 8 });
+            g.cmd(w, if !r.is_multiple_of(7) { rnd.next() % 24 } else { r << 8 });
         }
         for w in 0..64 {
             let (r, q) = (rnd.next(), rnd.next());
@@ -1093,7 +1130,7 @@ fn three_d() {
         g.cmd(1, flags);
         g.cmd(4, ctx);
         g.cmd(5, ring);
-        if kind == 0x200 && rnd.next() % 2 != 0 {
+        if kind == 0x200 && !rnd.next().is_multiple_of(2) {
             g.cmd(6, 4);
             g.cmd(7, 6);
             g.cmd_bytes(8, b"test");
@@ -1114,8 +1151,8 @@ fn three_d() {
             g.cmd(6, rnd.next() % 80);
         }
         let words = 6 + rnd.next() % 30;
-        let more = if rnd.next() % 3 != 0 { 0 } else { (rnd.next() % 64) * 4 };
-        let room = if rnd.next() % 9 != 0 { 24 + rnd.next() % 200 } else { rnd.next() % 24 };
+        let more = if !rnd.next().is_multiple_of(3) { 0 } else { (rnd.next() % 64) * 4 };
+        let room = if !rnd.next().is_multiple_of(9) { 24 + rnd.next() % 200 } else { rnd.next() % 24 };
         g.ram.fill(0x31000, 0xee, 24);
         let mut n = g.g(words, more, room);
         let fenced = flags & 3 == 3 && ring != 0;
@@ -1668,6 +1705,160 @@ fn full_width_contiguous_rows_into() {
     assert_eq!(&f16_dst_buf[3 * 72 + 64..4 * 72], &[0xaau8; 8], "last row trailing padding untouched");
 }
 
+/// Damage tile hashes: the same frame hashes the same however the guest's segments split it
+/// (one- and three-byte lengths and mid-pixel boundaries included), one changed pixel marks exactly its tile, row
+/// padding is not hashed, and a short blob or a segment outside RAM is refused.
+#[test]
+fn blob_tile_hashes_track_changed_tiles_across_segment_splits() {
+    testing::install();
+    let (w, h) = (200u32, 100u32);
+    let stride = w * 4 + 128;
+    let bytes = (stride * h) as usize;
+    let mut frame = vec![0u8; bytes];
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            let o = y * stride as usize + x * 4;
+            frame[o] = (x * 3 + y) as u8;
+            frame[o + 1] = (y * 7) as u8;
+            frame[o + 2] = (x ^ y) as u8;
+            frame[o + 3] = 0xff;
+        }
+    }
+    // One-byte segments with a 64-byte gap after each need 65 bytes of RAM per frame byte.
+    let ram = GuestRam::new(bytes * 65);
+    let n = (w.div_ceil(64) * h.div_ceil(64)) as usize;
+    let whole = vec![Entry::new(ram.pa(0), bytes as u32)];
+    let mut one = vec![0u64; n];
+    ram.write(0, &frame);
+    assert!(
+        blob_tile_hashes_band(&whole, 0, stride, (w, h), 64, 0, h.div_ceil(64), &mut one),
+        "the whole frame in one segment"
+    );
+
+    // The same bytes in segments of 1, 3, 7, 9 and 4093 bytes (not word- or pixel-aligned), each followed by a gap
+    // of bytes that are not the frame: the hashes must not change.
+    for chunk in [1usize, 3, 7, 9, 4093] {
+        let mut entries = Vec::new();
+        let (mut pos, mut at) = (0usize, 0usize);
+        while pos < bytes {
+            let len = chunk.min(bytes - pos);
+            ram.write(at, &frame[pos..pos + len]);
+            if at + len < ram.len() {
+                ram.write(at + len, &[0xEE; 64]);
+            }
+            entries.push(Entry::new(ram.pa(at), len as u32));
+            pos += len;
+            at += len + 64;
+        }
+        let mut split = vec![0u64; n];
+        assert!(
+            blob_tile_hashes_band(&entries, 0, stride, (w, h), 64, 0, h.div_ceil(64), &mut split),
+            "segments of {chunk} bytes"
+        );
+        assert_eq!(one, split, "a segment split must not change the hashes ({chunk})");
+    }
+
+    // One pixel of tile (2, 1) changes: only that tile's hash.
+    let (cx, cy) = (129usize, 70usize);
+    frame[cy * stride as usize + cx * 4] ^= 0x5a;
+    ram.write(0, &frame);
+    let mut changed = vec![0u64; n];
+    assert!(blob_tile_hashes_band(&whole, 0, stride, (w, h), 64, 0, h.div_ceil(64), &mut changed));
+    let expect = (cy as u32 / 64 * w.div_ceil(64) + cx as u32 / 64) as usize;
+    let diff: Vec<usize> = (0..n).filter(|&i| one[i] != changed[i]).collect();
+    assert_eq!(diff, vec![expect], "one pixel marks only its tile");
+
+    // Row padding is not part of the frame.
+    frame[w as usize * 4] ^= 0xff;
+    ram.write(0, &frame);
+    let mut padded = vec![0u64; n];
+    assert!(blob_tile_hashes_band(&whole, 0, stride, (w, h), 64, 0, h.div_ceil(64), &mut padded));
+    assert_eq!(changed, padded, "padding between rows is not hashed");
+
+    // Refusals.
+    let mut out = vec![0u64; n];
+    let short = vec![Entry::new(ram.pa(0), (bytes - stride as usize) as u32)];
+    assert!(
+        !blob_tile_hashes_band(&short, 0, stride, (w, h), 64, 0, h.div_ceil(64), &mut out),
+        "a blob shorter than the frame"
+    );
+    let elsewhere = vec![Entry::new(0x1000, 16)];
+    assert!(
+        !blob_tile_hashes_band(&elsewhere, 0, stride, (w, h), 64, 0, h.div_ceil(64), &mut out),
+        "a segment that is not RAM"
+    );
+}
+
+/// Solid tiles (`blob_tile_hashes`): a 64x64 tile is 64 identical rows, which a rotate-and-xor row fold cancels to
+/// one value whatever the colour. Two solid colours must hash differently, and a solid-colour change must show up as
+/// damage: the regression was that every solid tile hashed to 0.
+#[test]
+fn blob_tile_hashes_distinguish_solid_colours() {
+    testing::install();
+    let (w, h) = (64u32, 64u32);
+    let stride = w * 4;
+    let bytes = (stride * h) as usize;
+    let ram = GuestRam::new(bytes);
+    let entries = vec![Entry::new(ram.pa(0), bytes as u32)];
+    let mut hashes = Vec::new();
+    for colour in [[0x00u8, 0x00, 0x00, 0xff], [0x11, 0x22, 0x33, 0xff], [0xff, 0xff, 0xff, 0xff]] {
+        let mut frame = vec![0u8; bytes];
+        for pixel in frame.as_chunks_mut::<4>().0 {
+            pixel.copy_from_slice(&colour);
+        }
+        ram.write(0, &frame);
+        let mut out = vec![0u64; 1];
+        assert!(blob_tile_hashes_band(&entries, 0, stride, (w, h), 64, 0, h.div_ceil(64), &mut out), "one solid tile");
+        hashes.push(out[0]);
+    }
+    assert_ne!(hashes[0], hashes[1], "black and a dark grey must hash differently");
+    assert_ne!(hashes[1], hashes[2], "a dark grey and white must hash differently");
+    assert_ne!(hashes[0], hashes[2], "black and white must hash differently");
+    assert!(hashes.iter().all(|&h| h != 0), "no solid tile folds to zero: {hashes:?}");
+    let mut out = [0];
+    assert!(!blob_tile_hashes(&entries, 0, stride, (w, h), 64, &mut out));
+    assert_eq!(out, [0], "the frame path must skip hashing when it cannot split the work");
+}
+
+/// Parallel 4-strip `blob_tile_hashes` (`COPY_POOL`) matches `blob_tile_hashes_band` bit-for-bit across a large
+/// frame split across uneven guest segments.
+#[test]
+fn blob_tile_hashes_parallel_matches_serial_across_strips() {
+    testing::install();
+    drm_copy_init();
+    let (w, h) = (512u32, 512u32); // 262,144 pixels >= PARALLEL_MIN_PIXELS, 8x8 tiles
+    let stride = w * 4 + 32; // include row padding
+    let bytes = (stride * h) as usize;
+    let ram = GuestRam::new(bytes);
+    let mut frame = vec![0u8; bytes];
+    for (i, b) in frame.iter_mut().enumerate() {
+        *b = ((i * 37) ^ (i >> 7)) as u8;
+    }
+    ram.write(0, &frame);
+    let mut entries = Vec::new();
+    let mut pos = 0usize;
+    let mut step = 4096usize;
+    while pos < bytes {
+        let take = step.min(bytes - pos);
+        entries.push(Entry::new(ram.pa(pos), take as u32));
+        pos += take;
+        step = if step == 4096 { 12288 } else { 4096 };
+    }
+    let tiles_x = w.div_ceil(64) as usize;
+    let tiles_y = h.div_ceil(64);
+    let n = tiles_x * tiles_y as usize;
+    let mut serial = vec![0u64; n];
+    assert!(blob_tile_hashes_band(&entries, 0, stride, (w, h), 64, 0, tiles_y, &mut serial));
+    let mut parallel = vec![0u64; n];
+    assert_eq!(blob_tile_hashes_parallel(&entries, 0, stride, (w, h), 64, &mut parallel), Some(true));
+    assert_eq!(parallel, serial, "parallel tile hashing must match serial bit-for-bit");
+    let mut via_entry = vec![0u64; n];
+    assert!(blob_tile_hashes(&entries, 0, stride, (w, h), 64, &mut via_entry));
+    assert_eq!(via_entry, serial);
+    assert!(!blob_tile_hashes(&entries, 0, w * 4 - 4, (w, h), 64, &mut via_entry), "stride narrower than a row");
+    assert!(!blob_tile_hashes(&entries, 0, stride, (w, h), 64, &mut via_entry[..n - 1]), "output too small");
+}
+
 /// Parallel 4-strip `blob_rows_bgrx` (`xh-drm-copy` + `xh-drm-cp1..3`) matches single-threaded `Gpu::rows_into`
 /// byte-for-byte across S24 Ultra dimensions/mismatched strides (`1440x3120`, `scan.stride 5888 != d.stride 5760`),
 /// multi-segment guest backings including mid-pixel segment splits, partial dirty rects, matching strides with
@@ -1839,6 +2030,8 @@ fn shutdown_stops_workers_and_tears_down_gpu() {
 
     // Shutdown must call renderer shutdown, destroy ctx 5 BEFORE unreffing blob 10, and stop workers cleanly.
     shutdown(&dev);
+    // Shutdown can leave an unsatisfied wake counter: idle still returns for a stopped device.
+    idle(&dev);
     assert_eq!(fake.st().shutdowns, 1);
     assert_eq!(fake.st().contexts, 0);
     assert_eq!(fake.st().blobs, 0);
@@ -1987,4 +2180,349 @@ fn fast_lane_wakes_on_target_resource_without_waiting_for_unrelated_slow_blobs()
     assert_eq!(g.ram.u32(bad_resp), RESP_ERR_INVALID_RESOURCE_ID);
     assert_eq!(g.returned(), 2);
     shutdown(&dev);
+}
+
+#[test]
+fn blob_preflight_accepts_only_complete_guest_backed_requests() {
+    let mut request = vec![0; HDR + 32 + 16];
+    request[..4].copy_from_slice(&CMD_RESOURCE_CREATE_BLOB.to_le_bytes());
+    request[HDR..HDR + 4].copy_from_slice(&7u32.to_le_bytes());
+    request[HDR + 4..HDR + 8].copy_from_slice(&gpu3d::BLOB_HOST3D_GUEST.to_le_bytes());
+    request[HDR + 12..HDR + 16].copy_from_slice(&1u32.to_le_bytes());
+    request[HDR + 24..HDR + 32].copy_from_slice(&4096u64.to_le_bytes());
+    request[HDR + 32..HDR + 40].copy_from_slice(&0x1000u64.to_le_bytes());
+    request[HDR + 40..HDR + 44].copy_from_slice(&4096u32.to_le_bytes());
+    let original = request.clone();
+    let bound = |e: Entry| e.addr == 0x1000 && e.length == 4096;
+    assert_eq!(preflight_blob_request_with(&original, bound).unwrap(), [Entry::new(0x1000, 4096)]);
+    assert!(preflight_blob_request_with(&original, |_| false).is_none());
+    assert!(preflight_blob_request_with(&original[..original.len() - 1], bound).is_none());
+    request[HDR + 24..HDR + 32].copy_from_slice(&8192u64.to_le_bytes());
+    assert!(preflight_blob_request_with(&request, bound).is_none());
+    request[HDR + 24..HDR + 32].copy_from_slice(&4096u64.to_le_bytes());
+    request[HDR + 32..HDR + 40].copy_from_slice(&0x1001u64.to_le_bytes());
+    assert!(preflight_blob_request_with(&request, |_| true).is_none());
+    assert_eq!(preflight_blob_request_with(&original, bound).unwrap()[0].addr, 0x1000);
+}
+
+#[test]
+fn prepared_blob_commits_the_snapshot_without_blocking_fast_commands() {
+    use std::sync::mpsc::channel;
+    use std::time::{Duration, Instant};
+
+    testing::install();
+    let ram = GuestRam::new(1 << 20);
+    let board = Arc::new(FakeBoard::default());
+    let fake = Arc::new(Fake::default());
+    let registry = virtio::Registry::new();
+    let dev = create_in_mode(&registry, 0, 45, 8, 4, Some(Box::new(fake.clone())), board.clone(), true).unwrap();
+    let d = Driver::up(dev.clone() as Arc<dyn MmioDevice>, 0x59, 2, 16, ram.pa(0x10000)).unwrap();
+    let mut g = Guest { ram, d, board, dev: dev.clone() };
+
+    g.clear();
+    for (i, v) in [(0, CMD_CTX_CREATE), (4, 1), (6, 4), (7, gpu3d::CAPSET_DRM)] {
+        g.cmd(i, v);
+    }
+    g.cmd_bytes(8, b"test");
+    assert_eq!(g.g(24, 0, 24), 1);
+    assert_eq!(g.resp(0), RESP_OK_NODATA);
+
+    let (started_tx, started) = channel();
+    let (resume, resume_rx) = channel();
+    *fake.preparation_sync.lock().unwrap() = Some((started_tx, resume_rx));
+    let (req, resp, f_req, f_resp) = (0x30000, 0x31000, 0x30400, 0x31200);
+    g.ram.fill(resp, 0xee, 24);
+    g.ram.fill(f_resp, 0xee, 408);
+    g.ram.fill(req, 0, 128);
+    for (i, v) in [
+        (0, CMD_RESOURCE_CREATE_BLOB),
+        (4, 1),
+        (6, 50),
+        (7, gpu3d::BLOB_HOST3D_GUEST),
+        (8, 1),
+        (9, 1),
+        (10, 0x5205),
+        (12, 4096),
+        (14, g.pa(0x80000) as u32),
+        (15, (g.pa(0x80000) >> 32) as u32),
+        (16, 4096),
+    ] {
+        g.ram.set_u32(req + i * 4, v);
+    }
+    g.d.send_at(0, 0, &[(g.pa(req), 72, false), (g.pa(resp), 24, true)], false);
+    g.d.kick(0);
+    started.recv_timeout(Duration::from_secs(2)).expect("slow preparation did not start");
+    // Simulate mutated readable bytes after preparation took its owned snapshot.
+    g.ram.set_u32(req + 6 * 4, 51);
+    g.ram.set_u32(req + 10 * 4, 0x5206);
+
+    // An unrelated fast query can complete while the slow import is blocked.
+    g.ram.fill(f_req, 0, 24);
+    g.ram.set_u32(f_req, CMD_GET_DISPLAY_INFO);
+    g.d.send_at(0, 2, &[(g.pa(f_req), 24, false), (g.pa(f_resp), 408, true)], false);
+    g.d.kick(0);
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while g.ram.u32(f_resp) != RESP_OK_DISPLAY_INFO && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let fast_replied = g.ram.u32(f_resp);
+    resume.send(()).unwrap();
+    assert_eq!(fast_replied, RESP_OK_DISPLAY_INFO);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while g.ram.u32(resp) != RESP_OK_NODATA && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(g.ram.u32(resp), RESP_OK_NODATA);
+    assert_eq!(fake.prepared_commits.load(Ordering::Relaxed), 1);
+    assert_eq!(fake.st().blob_id, 0x5205);
+    let c = lock(&dev.device().core);
+    assert!(c.blob(50).is_some() && c.blob(51).is_none());
+}
+
+#[test]
+fn a_slow_offloaded_post_does_not_block_the_fast_queue() {
+    blocked_post(false);
+}
+
+#[test]
+fn reset_drops_the_inflight_offloaded_post_ack() {
+    blocked_post(true);
+}
+
+fn blocked_post(reset: bool) {
+    use std::sync::mpsc::channel;
+    use std::time::{Duration, Instant};
+
+    testing::install();
+    let ram = GuestRam::new(1 << 20);
+    let fake = Arc::new(Fake::default());
+    let board = Arc::new(FakeBoard::default());
+    board.display(8, 4, 32, 0);
+    board.st().direct = true;
+    board.st().post_inline = true;
+    let registry = virtio::Registry::new();
+    let dev = create_in_modes(&registry, 0, 43, 8, 4, Some(Box::new(fake.clone())), board.clone(), true, true).unwrap();
+    let d = Driver::up(dev.clone() as Arc<dyn MmioDevice>, 0x59, 2, 16, ram.pa(0x10000)).unwrap();
+    let mut g = Guest { ram, d, board: board.clone(), dev: dev.clone() };
+    g.clear();
+    for (i, v) in [(0, CMD_CTX_CREATE), (4, 1), (6, 4), (7, gpu3d::CAPSET_DRM)] {
+        g.cmd(i, v);
+    }
+    g.cmd_bytes(8, b"test");
+    assert_eq!(g.g(24, 0, 24), 1);
+    assert_eq!(g.resp(0), RESP_OK_NODATA);
+    g.clear();
+    for (i, v) in [(0, CMD_RESOURCE_CREATE_BLOB), (6, 20), (7, 1), (8, 8), (9, 1), (12, 4096)] {
+        g.cmd(i, v);
+    }
+    g.extra_u64s(&[g.pa(0x40000), 4096]);
+    assert_eq!(g.g(14, 16, 24), 1);
+    assert_eq!(g.resp(0), RESP_OK_NODATA);
+    g.clear();
+    for (i, v) in [(0, CMD_SET_SCANOUT_BLOB), (8, 8), (9, 4), (11, 20), (12, 8), (13, 4), (14, FMT_BGRX), (16, 32)] {
+        g.cmd(i, v);
+    }
+    assert_eq!(g.g(24, 0, 24), 1);
+    assert_eq!(g.resp(0), RESP_OK_NODATA);
+
+    g.ram.fill(0x40000, 0x37, 128);
+    let flush = |g: &mut Guest| {
+        g.clear();
+        for (i, v) in [(0, CMD_RESOURCE_FLUSH), (8, 8), (9, 4), (10, 20)] {
+            g.cmd(i, v);
+        }
+        assert_eq!(g.g(12, 0, 24), 1);
+        assert_eq!(g.resp(0), RESP_OK_NODATA);
+    };
+    if !reset {
+        // DRM's next buffer and shadow are written by different paths, never as two copies of one flush.
+        {
+            let mut b = board.st();
+            b.direct = false;
+            b.kms = Some(vec![0; 64 * 4].into_boxed_slice());
+        }
+        flush(&mut g);
+        assert!(board.st().kms.as_ref().unwrap()[..32].iter().all(|&b| b == 0x37));
+        assert_eq!(board.st().kms_writes, 1);
+        assert_eq!(board.st().flushes, 0);
+        assert!(board.pixels().iter().all(|&b| b == 0));
+        {
+            let mut b = board.st();
+            b.kms = None;
+            b.direct = true;
+            b.refuse = true;
+        }
+        flush(&mut g); // a refused post retires using the shadow fallback
+        assert!(board.pixels().iter().all(|&b| b == 0x37));
+        assert_eq!(board.st().flushes, 1);
+        board.st().refuse = false;
+    }
+
+    let (started_tx, started) = channel();
+    let (resume, resume_rx) = channel();
+    board.st().post_sync = Some((started_tx, resume_rx));
+    g.clear();
+    for (i, v) in [(0, CMD_RESOURCE_FLUSH), (4, 1), (8, 8), (9, 4), (10, 20)] {
+        g.cmd(i, v);
+    }
+    g.d.send_at(0, 0, &[(g.pa(0x30000), 48, false), (g.pa(0x31000), 24, true)], false);
+    g.d.kick(0);
+    started.recv_timeout(Duration::from_secs(2)).expect("offloaded post did not start");
+    assert_eq!(g.returned(), 0); // response is visible before the board sees the frame, not the used descriptor
+    assert_eq!(g.resp(0), RESP_OK_NODATA);
+
+    if reset {
+        dev.mmio_write(0x70, 4, 0);
+        g.ram.fill(0x31000, 0xa5, HDR);
+        resume.send(()).unwrap();
+        idle(&dev);
+        assert_eq!(g.returned(), 0); // old generation callback did not advance the ring
+        assert_eq!(g.resp(0), 0xa5a5a5a5);
+        assert!(lock(&dev.device().lanes).fences.is_empty());
+        assert!(lock(&dev.device().core).blob(20).is_none());
+        shutdown(&dev);
+        return;
+    }
+
+    let (q_req, q_resp, unref_req, unref_resp) = (0x30400, 0x31200, 0x30600, 0x31400);
+    g.ram.fill(q_resp, 0xee, 408);
+    g.ram.fill(unref_resp, 0xee, HDR);
+    g.ram.set_u32(q_req, CMD_GET_DISPLAY_INFO);
+    g.ram.set_u32(unref_req, CMD_RESOURCE_UNREF);
+    g.ram.set_u32(unref_req + HDR, 20);
+    g.d.send_at(0, 2, &[(g.pa(q_req), HDR as u32, false), (g.pa(q_resp), 408, true)], false);
+    g.d.send_at(0, 4, &[(g.pa(unref_req), (HDR + 4) as u32, false), (g.pa(unref_resp), HDR as u32, true)], false);
+    g.d.kick(0);
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let mut early_used = 0;
+    while early_used == 0 && Instant::now() < deadline {
+        early_used += g.returned();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let early_query = g.ram.u32(q_resp);
+    let early_unref = g.ram.u32(unref_resp);
+    resume.send(()).unwrap();
+    idle(&dev);
+    assert_eq!(early_query, RESP_OK_DISPLAY_INFO);
+    assert_eq!(early_unref, 0xeeeeeeee);
+    assert_eq!(early_used, 1); // copied response is visible but frame completion still awaits the post
+    assert_eq!(g.resp(0), RESP_OK_NODATA);
+    assert_eq!(g.ram.u32(unref_resp), RESP_OK_NODATA);
+    assert_eq!(g.returned(), 2); // both inline display ack and unref, once each
+    assert!(lock(&dev.device().lanes).fences.is_empty());
+    shutdown(&dev);
+}
+
+fn fence(head: u16, ctx: u32, ring: u32, fence: u64) -> Pending {
+    Pending { head, written: 24, ctx, ring, fence, gen: 1 }
+}
+
+fn retired_heads(fences: &mut PendingFences, ctx: u32, ring: Option<u32>, id: u64) -> Vec<u16> {
+    fences.take_completed(ctx, ring, id).into_pending().map(|p| p.head).collect()
+}
+
+#[test]
+fn fence_index_preserves_ring_isolation_and_submission_order() {
+    let mut fences = PendingFences::default();
+    for p in [
+        fence(1, 4, 2, 90),
+        fence(2, 4, 3, 1),
+        fence(3, 5, 2, 1),
+        fence(4, 4, 2, 12),
+        fence(5, 4, 2, 11),
+        fence(6, 4, 2, 12),
+    ] {
+        fences.push(p);
+    }
+    assert_eq!(retired_heads(&mut fences, 4, Some(2), 12), [4, 5, 6]);
+    assert!(retired_heads(&mut fences, 4, Some(2), 12).is_empty());
+    assert_eq!(retired_heads(&mut fences, 5, Some(2), 12), [3]);
+    assert_eq!(retired_heads(&mut fences, 4, None, 0), [1, 2]);
+    assert!(!fences.contexts.contains_key(&4));
+    assert!(retired_heads(&mut fences, 4, None, 0).is_empty());
+}
+
+#[test]
+fn fence_index_reset_and_context_reuse_leave_no_stale_commands() {
+    let mut fences = PendingFences::default();
+    fences.push(fence(1, 0, 0, 1)); // display-helper completion
+    fences.push(fence(2, 4, 1, 1));
+    assert_eq!(retired_heads(&mut fences, 4, None, 0), [2]);
+    fences.push(fence(3, 4, 1, 1));
+    assert_eq!(retired_heads(&mut fences, 4, Some(1), 1), [3]);
+    fences.clear();
+    assert!(retired_heads(&mut fences, 0, Some(0), 1).is_empty());
+    assert!(fences.is_empty());
+    assert!(fences.contexts.is_empty());
+}
+
+#[test]
+fn fence_index_matches_flat_list_across_interleaved_completions() {
+    let mut fences = PendingFences::default();
+    let mut reference = Vec::<Pending>::new();
+    // Fixed LCG for reproducible mixed holds, retirements, context destroys, and resets.
+    let mut state = 1u32;
+    for head in 0..4096 {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        let (ctx, ring, id) = ((state >> 8) % 37, (state >> 16) % 11, u64::from((state >> 24) % 17));
+        match state % 32 {
+            0 => {
+                fences.clear();
+                reference.clear();
+            }
+            1..=12 => {
+                let ring = (state & 3 != 0).then_some(ring);
+                let mut expected = Vec::new();
+                reference.retain(|p| {
+                    if p.ctx == ctx && ring.is_none_or(|r| p.ring == r && p.fence <= id) {
+                        expected.push(p.head);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                assert_eq!(retired_heads(&mut fences, ctx, ring, id), expected);
+            }
+            _ => {
+                let p = fence(head, ctx, ring, id);
+                fences.push(p);
+                reference.push(p);
+            }
+        }
+    }
+    for ctx in 0..37 {
+        let expected = reference.iter().filter(|p| p.ctx == ctx).map(|p| p.head).collect::<Vec<_>>();
+        assert_eq!(retired_heads(&mut fences, ctx, None, 0), expected);
+    }
+}
+
+#[test]
+fn slow_completion_signals_only_the_ready_fast_dependency() {
+    let mut lanes = Lanes {
+        kicks: 1,
+        served: 1,
+        slow_queued: 5,
+        fast_wait_active: true,
+        fast_wait_res: 42,
+        fast_wait_before: 4,
+        ..Lanes::default()
+    };
+    assert!(!lanes.finish_slow(Some(41)));
+    assert!(!lanes.finish_slow(None));
+    assert_eq!(lanes.fast_waiting, 0);
+    assert!(!lanes.is_idle());
+    assert!(lanes.finish_slow(Some(42)), "resource releases fast lane before the FIFO cutoff");
+    assert_eq!(lanes.fast_waiting, 1);
+    assert!(!lanes.fast_wait_active);
+    assert!(!lanes.finish_slow(Some(42)), "already released; do not claim a second fast turn");
+    assert!(!lanes.is_idle());
+    assert!(!lanes.finish_slow(None));
+    assert!(lanes.is_idle());
+
+    let mut lanes =
+        Lanes { slow_queued: 3, fast_wait_active: true, fast_wait_res: 42, fast_wait_before: 2, ..Lanes::default() };
+    assert!(!lanes.finish_slow(None));
+    assert!(lanes.finish_slow(None), "an uncreated resource falls back to the FIFO cutoff");
+    assert_eq!(lanes.fast_waiting, 1);
+    assert!(!lanes.is_idle(), "later slow jobs need not finish before resuming fast work");
 }

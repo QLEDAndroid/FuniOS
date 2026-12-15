@@ -1,5 +1,75 @@
 # sapd: the App Store's action signature, made on the phone (Rust)
 
+## Native iKernel
+
+Native iPhone takeovers start SAPD automatically when the owner has staged an enabled kit.
+Update `bin/xnuhost`, `bin/ikernel` and `bin/oneios-tool` together. An existing OneOS SAPD
+installation needs no new Data seed. The runtime package contains the startup code. The signer,
+Mescal client and Apple assets remain local to the installed image or its add-on.
+
+1. Before launchd, xnuhost runs `oneios-tool sapd native` in the switch namespace. The image's
+   `kernel.kc.gpuaddon` takes precedence for SAPD. A GPU-only sidecar allows the local
+   `overlay/userland/sapd` kit. A disabled or incomplete SAPD sidecar prevents fallback.
+   The tool checks the enabled marker, service configuration, iOS Mach-O types, sidecar CDHashes
+   against the manifest-listed owner trust file or overlay file digests against the manifest,
+   and all four Apple asset sizes and SHA-256 pins. Preparation is offline.
+2. The tool writes the six payload files and a copy of the current launchd cache under
+   `<ikernel-scratch>/native-sapd`. Only those mounts are presented read-only to the guest at
+   `/private/var/oneios/native-sapd` and `/System/Library/xpc/launchd.plist`.
+   The session cache adds the `org.oneios.sapd` job as `mobile` with `SAPD_HOME`, launchd's bootstrap
+   port, keepalive and a 30-second restart throttle. The original cache and its backup stay intact.
+3. After both mounts succeed, iKernel supplies only `libhakios-mescal.dylib` to the specific
+   App Store, Weather, Stocks, Music and related framework executables listed in `runtime/ikernel/src/proc.rs`
+   (`mescal_client`). Existing library entries are preserved. The runtime leaves account credentials,
+   activation, purchases, entitlements and protected playback to Apple's services.
+4. Session teardown removes the mounts. The next boot revalidates the source before reusing scratch
+   files. Watch, macOS, custom initial programs, an existing or explicitly disabled `org.oneios.sapd`
+   job, and missing or invalid kits skip automatic startup. For rollback, set
+   `oneios-service-addon=0` in the effective boot arguments and restart. Native startup also honors
+   `oneios-sapd-inject=0`, `sheng-gpu-addon=0` and a kit staged with `--disable-sapd`.
+
+**Validation on 2026-12-14.** Host checks covered both kit sources, missing and damaged inputs,
+directory permissions, preservation of the stock cache, client selection and read-only mount teardown.
+The local 0.1.81 kit and the S24 Ultra's installed image fixture both passed staging. On S24 Ultra
+24B156 Boot 26, the switch log recorded `org.oneios.sapd and Mescal client mounted read-only`
+and `oneios-tool phone ikernel status` reached the listener while the signer was warming up.
+On Boot 27 the owner reported SAP working. The session recorded Mescal requests from
+Weather, weatherd and App Store. The last independent listener check occurred before
+those requests. Apple ID sign-in and protected playback were not verified.
+Check for `native SAPD: listener responded, signer ready` and
+`ikernel: sapd: Mescal client requested for` in the status and session log respectively.
+Guest stderr goes to `/private/var/tmp/oneios-sapd.log`. Look for a successful signature there
+and verify the requested catalog or forecast in the app. A mount or a listener alone proves neither.
+
+**Stocks on 24B156.** On S24 Ultra Boot 39 the signer reported ready, but the stock Stocks
+app did not receive the catalog client. In the same process the log records twelve
+`StocksKitAuthService` Mescal failures with `AMSErrorDomain` 12 (hardware information
+unavailable) followed by failed quote fetches. Native iKernel now includes exactly
+`/Applications/Stocks.app/Stocks` and the existing OS Cryptex aliases when the session kit
+is enabled. No extension, account service, login or trust policy changed. Host tests
+cover the stock path, opt-out, alternate roots and lookalikes. The fix still requires a
+phone check. Rebuild `bin/ikernel`, launch Stocks and check for a Mescal client request
+from that executable, successful quote refresh and no recurring code 12.
+
+**S24 Ultra Boot 36.** All three kit entries were applied. The saved listener tail had five DNS
+errors, two deferred requests and four failures with zero successful signatures. The last reported
+failure was a warm-up timeout. App Store started before Wi-Fi received a usable address. Use
+`oneios-tool phone ikernel status` to distinguish the live listener reply from those saved events.
+The tool counts only the last 64 KiB, starting at the last listener banner when present. A partial
+tail can omit earlier events. A refreshed native kit uses iKernel resolution at the native SAPD
+home and skips the hosted mDNS wait. Verify the updated kit with a live ready reply, successful
+signature counts and visible catalog results.
+
+Native iPhone preparation and `phone ikernel sync-v54` now retain or restore the stock
+`appleaccountd`, `appleidsetupd`, `akd`, `amsaccountsd`, `appstored` and `itunesstored`
+Mach services on demand. Existing roots need the original launchd cache for missing definitions.
+The Watch policy is unchanged. The SEP-dependent FairPlay job remains unavailable.
+These stock jobs are independent of SAPD. Native catalog loading, Weather, authentication and
+protected media still need independent verification. The hosted XNU results below apply only to
+that engine.
+
+## Hosted XNU
+
 `tools/sapd` is a small storefront-signing service, written in Rust by OneiOS as a clean port of
 [ipatool](https://github.com/majd/ipatool) v2.7.0's SAP (Mescal) engine. On the iOS boot it listens on
 `127.0.0.1:8099` and answers `POST /sign` from the App Store / Weather chain, producing the
@@ -53,7 +123,18 @@ API FFI), `machine` + `shims` (the SAP guest: memory regions, scratch, SysV call
 the shim services the Apple binaries import), `protocol` (the SAP setup certificate GET + exchange POST),
 `signer`, `service` (the HTTP `/sign` + `/healthz` surface on the loopback).
 
+One port from [DenialOfGravity/ios-redfin](https://github.com/DenialOfGravity/ios-redfin) (MIT, (c) 2026
+dipa-studio), which builds its own store chain on this crate: `Xar::open_file_at` opens the payload's
+bzip2 stream with a direct mid-payload seek (one ranged request) where read-and-discard would pull every
+skipped byte through the reader. Their hardware-ID override patch is **not** taken: OneiOS's compiled-in
+`SAP_HARDWARE_ID` marker is the identity the working auth chain is bound to.
+
 ## The build
+
+`oneios-tool build guest compat` builds the in-tree Apple ID, activation, and location shims plus the
+FairPlay companion for the default release add-on. It does not build standalone SAPD or fetch Apple assets.
+The release checks the two hosted kernel patches and logs inclusion per guest build. The separate SAPD kit
+below is separate from the runtime package.
 
 The Rust guest builder owns the orchestration (no Python, no Go module in the tree, no Apple file in the
 repo — everything it downloads or builds lands in git-ignored `out/`):
@@ -95,7 +176,11 @@ host/assets. The iOS component additionally needs the repo's ld64 SDK toolchain 
 needs ldid (found in `PATH` or the iOS cctools directory). Missing tools for an explicitly selected
 component are errors. A phone boot remains a separate Mac-driven test.
 
-## Staging into the image (opt-in)
+## Staging into the image
+
+A local repository-backed image build requires the complete phone kit by default and rejects a
+missing or unsigned component before staging. Use `--no-sapd` to opt out explicitly. The app's
+phone-only image builder does not install this local kit or acquire its Apple assets by default.
 
 `sapd` is too big for the RAM disk, so it goes in the flash image like the reference. On OneiOS the
 mapping is:
@@ -132,6 +217,22 @@ other seed services remain visible and Apple's launchd cache is untouched. Servi
 (`oneios-service-addon=0` disables them), and `--disable-sapd` stages sapd without its enabled marker. The phone
 boot must prove the mounts, signatures, and listener; this migration was host-tested only.
 
+On the phone the same add-on is assembled by `oneios-tool image sapd-place --stage STAGE --out DIR --kit KITDIR`
+(`oneios-imagebuild/src/sapdplace.rs`): `KITDIR` is an `out/sapd`-shaped folder plus the signed arm64e
+`oneios-init` (and `oneios-oslog` beside it when there is one), verified by `verify_materials`, and packed by the
+same `service_addon_files` the PC path uses, so an existing sidecar keeps its Metal, camera and unrelated service
+members. A set that has no sidecar of its own starts from the staged runtime's add-on
+(`runtime/kernel/<build>/gpuaddon`, else `runtime/kernel/gpuaddon`, with xnuhost's `oneios-target` rule), so the
+placed sidecar does not hide the runtime's Metal plug-in, capture plug-in and compatibility dylibs once it wins at
+boot; an add-on whose plug-ins name another build is left out, as xnuhost leaves it out, and one that cannot be
+read is refused.
+It writes only `DIR/kernel.kc.gpuaddon`, `DIR/owner-trust.json` (the set's, with the add-on's CDHashes)
+and `DIR/manifest.json`, which the app's root script moves into `image/`. One difference from `sapd-patch
+--addon`: `addons/libhakios-store.dylib` is packed as well, so hosted 0031 mounts the store library at
+`/System/Library/Extensions/` beside the Mescal library and the four `liboneios-*` dylibs (an older add-on's copy
+of that path is replaced, never doubled). Apple's four asset files stay in the service tree only and are never
+copied under `addons/`.
+
 **Loading the Mescal hook and FairPlay fast-fail stub on the addon path (hosted patch 0124).** The addon path
 never edits Apple's launchd cache, so hosted patch **0124** adds `DYLD_INSERT_LIBRARIES` at exec time in the
 kernel instead and marks the gated image `CS_GET_TASK_ALLOW` (clearing `CS_RESTRICT`) so dyld honours the
@@ -167,6 +268,11 @@ union-mounts them at `/System/Library/Extensions/` (where Apple's Sandbox and Sy
     complex 1 OOL -> complex OOL reply) are multiplexed FairPlay-obfuscated OOL RPCs; when stub fallback is
     active, they stay honestly refused with `KERN_FAILURE`.
 
+The companion is also the kernel relay's handler (2026-12-10): it opens the FairPlay service with the type
+`0x4f4e45` and services `OneiOSFairPlayRelayUserClient` (0 register, 1 next, 2 answer), so every call the
+bridge does not implement in software is decided in user space
+(kernel/patches/oneios-hosted/fairplay/README.md, "The user-space relay").
+
 The gate is `oneios-sapd-inject` (default on; `oneios-sapd-inject=0` is the opt-out) plus 0121's
 `/private/var/oneios/enabled/sapd` marker. On a store without sapd the marker is absent and the patch is
 inert — no S24 Ultra default changes for a non-sapd boot. Each gated exec logs
@@ -178,6 +284,18 @@ inert — no S24 Ultra default changes for a non-sapd boot. Each gated exec logs
 and staged into the same NGPUADD2 addon under `addons/` (union-mounted at `/System/Library/Extensions/` by hosted 0031).
 Each shim is injected automatically when its dylib is present in `/System/Library/Extensions/` unless disabled via
 `boot-args-add=oneios-appleid-compat=0`:
+
+Every hook checks the method's real type encoding before it replaces anything and refuses with
+`Unexpected <hook> ABI` rather than hooking a method it does not understand (`oneios_matches_signature`, whose
+decisions are the host-tested `oneios_type_matches_c` in `OneiOSCompatLogic.h`): `BOOL` accepts `B` and `c`,
+`INT` accepts every integer width (`c C s S i I l L q Q`), an expected object accepts `@` and a block `@?`, and
+everything else must match byte for byte. An iOS 27.2.1 (24B156) boot showed three shapes the earlier, narrower
+check refused: `-[AMSURLSession dataTaskWithRequest:signpostID:completionHandler:]` declares its signpostID `I`
+and its completion handler `@?`, `-[SSVFairPlaySAPSession signData:completionBlock:]` declares its block `@?`,
+and `+[AMSPurchaseProtocolHandler reversePushSamplingPercentageForTask:]` carries three arguments (class,
+selector, task). Fixed on 2026-12-10; the hooks are still not phone-proven on 24B156. Every hook of an activator
+is tried whatever the others did (`oneios_try_hook`): a selector whose ABI a build does not have no longer keeps
+the remaining hooks of the same activator from being installed, and the activator reports the first refusal.
 
 - `/System/Library/Extensions/liboneios-appleid.dylib` (`tools/sapd/compat/OneiOSAppleID.mm`) -> `akd`, `accountsd`,
   `appstored`, `itunesstored`, `amsaccountsd`, and `AppStore` (colon-joined as
@@ -195,9 +313,14 @@ Each shim is injected automatically when its dylib is present in `/System/Librar
   `mobileactivationd`: interposes `MGCopyAnswer` strictly inside `mobileactivationd` to answer dev-fuse values
   (`CertificateProductionStatus=0`, `EffectiveProductionStatusAp=0`, `CertificateSecurityMode=1`,
   `EffectiveSecurityModeSEP=1`) and hooks `-[DeviceType should_hactivate]` -> `YES` (leaving
-  `-[MobileActivationDaemon getActivationStateWithCompletionBlock:]` untouched). Pair with
-  `identity-production-fuses=1` in `xnuhost.conf` (docs/userland.md section 4c) so the rest of userland sees
-  production fuses while `mobileactivationd` stays activated.
+  `-[MobileActivationDaemon getActivationStateWithCompletionBlock:]` untouched). Automatically paired with
+  `identity-production-fuses=auto` (default, docs/userland.md section 4c): `xnuhost` enables production fuses in
+  the device tree **only** when all four safety gates hold — `addons/liboneios-activation.dylib` is non-empty in
+  the loaded `gpuaddon`, the kernel carries hosted 0124's `oneios-appleid-compat` injection, and neither
+  `sheng-gpu-addon=0` nor `oneios-appleid-compat=0` is set in boot-args — otherwise staying dev-fused (`0`) so
+  `Setup.app` can never loop on `"Unable to Activate"` (issue #109; `identity-production-fuses=0` forces dev fuses,
+  `=1` forces production fuses with a warning if any gate is unmet; proof in `xnuhost.log`:
+  `identity: production-fuses=<auto|0|1> -> <0|1> (<reason>)`).
 - `/System/Library/Extensions/liboneios-location.dylib` (`tools/sapd/compat/OneiOSLocation.mm`) -> `locationd`:
   hooks `-[CLMescalSigner initInSilo:]` -> `nil` so `locationd` takes its own SAP-init failure path instead of
   blocking its silo on `fairplayd`.
@@ -238,6 +361,12 @@ The direct Cargo fallback (no `SAPD_UNICORN_LIB`) passed the same 20 unit tests.
 boot (the Mac drives the phone).
 
 ### What a staged boot on the phone must show
+
+Before a boot, `oneios-tool image patches --stage /data/local/tmp/oneios` says what is staged: `sapd-service`
+(the add-on's `oneios/services.d/sapd.conf`, `oneios/enabled/sapd`, `oneios/bin/oneios-init` and
+`oneios/sapd/sapd-ios`), `sapd-mescal` (`addons/libhakios-mescal.dylib` and `addons/libhakios-store.dylib`),
+`sapd-assets` (the four Apple files under the add-on's `sapd-home` path; `unknown` while the service itself is
+absent) and `conf` (a `oneios-sapd-inject=0` or `oneios-service-addon=0` kill-switch in `config/xnuhost.conf`).
 
 From `phone log --save FILE` (xnuhost.log; the `guest …` lines) and `phone pull-log` (iOS os_log) once the
 kit is staged — on the addon path via the `--addon` step, or in a seed via `--patch-sapd`:
@@ -293,7 +422,9 @@ addon).** Verified live on the phone:
      `(in=32 out=32)` (~35x `0xe00002c7`). `OneiOSFairPlay.cpp` now answers 4-byte wire queries on selectors 22/23
      alongside the full 104/24-byte structs (verified `0x0` in boot 13), keeps hardware-keyed selectors 21 (`in=552`)
      and 40 (`in=32`) honestly refused (`0xe00002c7`, zero DRM bypass), and raises `kMaxSelector` to 48 to deduplicate
-     selector 40 logs.
+     selector 40 logs. Since 2026-12-10 a refused selector-21 frame also prints why, a bounded number of times per
+     boot: `oneios-fairplay: selector 21 refused: <reason> (len=<n> in[0]=<b0> in[1]=<b1> head=<w0> <w1>)`, so a boot
+     log says which check saw the frame and what its head was (kernel/patches/oneios-hosted/fairplay/README.md).
   2. When real `fairplayd.H2` returned from `main()` (~2–5 s after startup), dyld's `libSystemHelpers->exit()` bypassed
      `__DATA,__interpose` on `exit`/`_exit` and caused a 10.5 s respawn loop that left `com.apple.fairplayd.versioned`
      unserviced and stalled Apple Music's Radio tab. `fairplay_serve.c` now arms `atexit()` + `__attribute__((destructor))`
@@ -320,5 +451,5 @@ Weather showing a forecast are the acceptance proxies.
 
 ## Not one-boot probe
 
-This is a real service (a signer + a boot job + an opt-in image stage), not a probe. The only "probe"
+This is a real service (a signer + a boot job + a local image stage), not a probe. The only "probe"
 surface is a cheap lasting `sign(N bytes) -> …` log line that a staged boot needs to prove the chain.

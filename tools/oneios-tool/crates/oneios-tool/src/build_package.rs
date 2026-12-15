@@ -19,7 +19,7 @@ const NDK_REVISION: &str = "28.2.13676358";
 const TARGET: &str = "aarch64-linux-android";
 const IOSPLUS10_PIN: &str = "146e889430bab755329dde7104cc0fa002f44bfb";
 const ENT_NB: &str = "NativeAdrenoMetal";
-const USAGE: &str = "usage: oneios-tool build package [--with-gunyah] [all] VERSION\n       oneios-tool build package runtime [--with-gunyah] STAGE\n       oneios-tool build package phone-tool VERSION STAGE\n       oneios-tool build package catalogs STAGE";
+const USAGE: &str = "usage: oneios-tool build package [--with-gunyah] [--with-ikernel] [all] VERSION\n       oneios-tool build package runtime [--with-gunyah] [--with-ikernel] STAGE\n       oneios-tool build package phone-tool VERSION STAGE\n       oneios-tool build package catalogs STAGE";
 
 type Result<T> = std::result::Result<T, Failure>;
 
@@ -31,17 +31,11 @@ struct Failure {
 
 impl Failure {
     fn new(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-            code: 1,
-        }
+        Self { message: message.into(), code: 1 }
     }
 
     fn refused(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-            code: 3,
-        }
+        Self { message: message.into(), code: 3 }
     }
 }
 
@@ -76,8 +70,7 @@ fn jobs() -> usize {
 }
 
 fn executable(path: &Path) -> bool {
-    path.metadata()
-        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    path.metadata().is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 
 fn mode(path: &Path, bits: u32) -> Result<()> {
@@ -91,10 +84,7 @@ fn tool() -> Result<PathBuf> {
 
 fn checked(command: &mut Command, what: &str) -> Result<()> {
     let status = command.status().map_err(|error| {
-        Failure::new(format!(
-            "{what}: could not start {}: {error}",
-            command.get_program().to_string_lossy()
-        ))
+        Failure::new(format!("{what}: could not start {}: {error}", command.get_program().to_string_lossy()))
     })?;
     if status.success() {
         Ok(())
@@ -105,21 +95,14 @@ fn checked(command: &mut Command, what: &str) -> Result<()> {
 
 fn output(command: &mut Command, what: &str) -> Result<Output> {
     let output = command.output().map_err(|error| {
-        Failure::new(format!(
-            "{what}: could not start {}: {error}",
-            command.get_program().to_string_lossy()
-        ))
+        Failure::new(format!("{what}: could not start {}: {error}", command.get_program().to_string_lossy()))
     })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return fail(format!(
             "{what}: {}{}",
             output.status,
-            if stderr.trim().is_empty() {
-                String::new()
-            } else {
-                format!(": {}", stderr.trim())
-            }
+            if stderr.trim().is_empty() { String::new() } else { format!(": {}", stderr.trim()) }
         ));
     }
     Ok(output)
@@ -127,8 +110,7 @@ fn output(command: &mut Command, what: &str) -> Result<Output> {
 
 fn stdout(command: &mut Command, what: &str) -> Result<String> {
     let output = output(command, what)?;
-    String::from_utf8(output.stdout)
-        .map_err(|_| Failure::new(format!("{what}: output is not UTF-8")))
+    String::from_utf8(output.stdout).map_err(|_| Failure::new(format!("{what}: output is not UTF-8")))
 }
 
 fn require_program(name: &str) -> Result<()> {
@@ -141,18 +123,13 @@ fn require_program(name: &str) -> Result<()> {
 }
 
 fn valid_version(version: &str) -> bool {
-    let (core, suffix) = version
-        .split_once('-')
-        .map_or((version, None), |(a, b)| (a, Some(b)));
+    let (core, suffix) = version.split_once('-').map_or((version, None), |(a, b)| (a, Some(b)));
     let numbers: Vec<_> = core.split('.').collect();
-    let core_ok = numbers.len() == 3
-        && numbers
-            .iter()
-            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
+    let core_ok =
+        numbers.len() == 3 && numbers.iter().all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
     let suffix_ok = suffix.is_none_or(|s| {
         let mut bytes = s.bytes();
-        bytes.next().is_some_and(|b| b.is_ascii_alphanumeric())
-            && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'.')
+        bytes.next().is_some_and(|b| b.is_ascii_alphanumeric()) && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'.')
     });
     core_ok && suffix_ok
 }
@@ -172,28 +149,19 @@ struct Ndk {
 
 fn ndk() -> Result<Ndk> {
     let home = path_setting("HOME");
-    let sdk_default = home.as_ref().map(|home| {
-        home.join(if cfg!(target_os = "macos") {
-            "Library/Android/sdk"
-        } else {
-            "Android/Sdk"
-        })
-    });
+    let sdk_default = home
+        .as_ref()
+        .map(|home| home.join(if cfg!(target_os = "macos") { "Library/Android/sdk" } else { "Android/Sdk" }));
     let root = path_setting("ANDROID_NDK_ROOT")
         .or_else(|| path_setting("NDK"))
         .or_else(|| path_setting("ANDROID_SDK_ROOT").map(|sdk| sdk.join("ndk").join(NDK_REVISION)))
         .or_else(|| sdk_default.map(|sdk| sdk.join("ndk").join(NDK_REVISION)))
         .ok_or_else(|| Failure::new("set ANDROID_NDK_ROOT to the pinned Android NDK"))?;
     let properties = root.join("source.properties");
-    let found = fs::read_to_string(&properties)
-        .unwrap_or_default()
-        .lines()
-        .find_map(|line| {
-            line.strip_prefix("Pkg.Revision").and_then(|rest| {
-                rest.split_once('=')
-                    .map(|(_, value)| value.trim().to_owned())
-            })
-        });
+    let found = fs::read_to_string(&properties).unwrap_or_default().lines().find_map(|line| {
+        line.strip_prefix("Pkg.Revision")
+            .and_then(|rest| rest.split_once('=').map(|(_, value)| value.trim().to_owned()))
+    });
     if found.as_deref() != Some(NDK_REVISION) {
         return fail(format!(
             "NDK {NDK_REVISION} needed at {} (found '{}')",
@@ -209,9 +177,7 @@ fn ndk() -> Result<Ndk> {
         .filter(|path| executable(&path.join("llvm-strip")))
         .collect();
     bins.sort();
-    let bin = bins
-        .pop()
-        .ok_or_else(|| Failure::new(format!("no LLVM tools under {prebuilt:?}")))?;
+    let bin = bins.pop().ok_or_else(|| Failure::new(format!("no LLVM tools under {prebuilt:?}")))?;
     let clang = bin.join("aarch64-linux-android30-clang");
     if !executable(&clang) {
         return fail(format!("no {}", clang.display()));
@@ -223,13 +189,8 @@ fn copy_file(source: &Path, dest: &Path) -> Result<()> {
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::copy(source, dest).map_err(|error| {
-        Failure::new(format!(
-            "copy {} to {}: {error}",
-            source.display(),
-            dest.display()
-        ))
-    })?;
+    fs::copy(source, dest)
+        .map_err(|error| Failure::new(format!("copy {} to {}: {error}", source.display(), dest.display())))?;
     let permissions = fs::metadata(source)?.permissions();
     fs::set_permissions(dest, permissions)?;
     Ok(())
@@ -255,10 +216,7 @@ fn copy_tree(source: &Path, dest: &Path) -> Result<()> {
     } else if meta.is_file() {
         copy_file(source, dest)?;
     } else {
-        return fail(format!(
-            "{}: not a regular file, directory or symbolic link",
-            source.display()
-        ));
+        return fail(format!("{}: not a regular file, directory or symbolic link", source.display()));
     }
     Ok(())
 }
@@ -274,7 +232,7 @@ fn copy_tree_contents(source: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
-fn runtime_stage(root: &Path, stage: &Path, with_gunyah: bool, workers: usize) -> Result<bool> {
+fn runtime_stage(root: &Path, stage: &Path, with_gunyah: bool, with_ikernel: bool, workers: usize) -> Result<bool> {
     job::step("Android runtime");
     let tool = tool()?;
     if root.join("runtime/build.sh").is_file() || root.join("runtime/Cargo.toml").is_file() {
@@ -282,16 +240,13 @@ fn runtime_stage(root: &Path, stage: &Path, with_gunyah: bool, workers: usize) -
         let mut command = Command::new(tool);
         command.args(["build", "--progress", "off", "runtime"]);
         command.env("JOBS", workers.max(1).to_string());
-        if with_gunyah
-            && setting("GUNYAH_BIN").is_none()
-            && root.join("runtime/gunyah/Cargo.toml").is_file()
-        {
+        if with_gunyah && setting("GUNYAH_BIN").is_none() && root.join("runtime/gunyah/Cargo.toml").is_file() {
             command.arg("--with-gunyah");
         }
-        command
-            .arg(stage)
-            .env("ONEIOS_ROOT", root)
-            .env("SOURCE_DATE_EPOCH", source_epoch(root)?);
+        if with_ikernel {
+            command.arg("--with-ikernel");
+        }
+        command.arg(stage).env("ONEIOS_ROOT", root).env("SOURCE_DATE_EPOCH", source_epoch(root)?);
         if let Some(ndk) = path_setting("NDK") {
             command.env("NDK", ndk);
         }
@@ -301,14 +256,14 @@ fn runtime_stage(root: &Path, stage: &Path, with_gunyah: bool, workers: usize) -
         }
         Ok(false)
     } else {
+        if with_ikernel {
+            return fail("--with-ikernel requires the runtime builder");
+        }
         println!("package: no runtime builder yet: placeholder xnuhost");
         let ndk = ndk()?;
         fs::create_dir_all(stage.join("bin"))?;
         let api = setting("ANDROID_API").unwrap_or_else(|| OsString::from("35"));
-        let clang = ndk.bin.join(format!(
-            "aarch64-linux-android{}-clang",
-            api.to_string_lossy()
-        ));
+        let clang = ndk.bin.join(format!("aarch64-linux-android{}-clang", api.to_string_lossy()));
         if !executable(&clang) {
             return fail(format!("no {}", clang.display()));
         }
@@ -355,10 +310,7 @@ fn phone_tool(root: &Path, stage: &Path, version: &str, ndk: &Ndk, workers: usiz
     job::step("phone oneios-tool");
     let source = if let Some(source) = path_setting("ONEIOS_TOOL_ANDROID") {
         if !source.is_file() {
-            return fail(format!(
-                "ONEIOS_TOOL_ANDROID={} is not a file",
-                source.display()
-            ));
+            return fail(format!("ONEIOS_TOOL_ANDROID={} is not a file", source.display()));
         }
         source
     } else {
@@ -376,22 +328,13 @@ fn phone_tool(root: &Path, stage: &Path, version: &str, ndk: &Ndk, workers: usiz
             .env("CC_aarch64_linux_android", &clang)
             .env("AR_aarch64_linux_android", ndk.bin.join("llvm-ar"))
             .env("CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER", &clang)
-            .args([
-                "build",
-                "--release",
-                "--locked",
-                "--target",
-                TARGET,
-                "--jobs",
-            ])
+            .args(["build", "--release", "--locked", "--target", TARGET, "--jobs"])
             .arg(workers.max(1).to_string())
             .args(["-p", "oneios-tool", "--manifest-path"])
             .arg(root.join("tools/oneios-tool/Cargo.toml"));
-        checked(&mut command, "oneios-tool Android build").map_err(|error| {
-            Failure::new(format!("{} (rustup target add {TARGET}?)", error.message))
-        })?;
-        let target = path_setting("CARGO_TARGET_DIR")
-            .unwrap_or_else(|| root.join("tools/oneios-tool/target"));
+        checked(&mut command, "oneios-tool Android build")
+            .map_err(|error| Failure::new(format!("{} (rustup target add {TARGET}?)", error.message)))?;
+        let target = path_setting("CARGO_TARGET_DIR").unwrap_or_else(|| root.join("tools/oneios-tool/target"));
         let target = std::path::absolute(target)?;
         let binary = target.join(TARGET).join("release/oneios-tool");
         if !binary.is_file() {
@@ -402,22 +345,14 @@ fn phone_tool(root: &Path, stage: &Path, version: &str, ndk: &Ndk, workers: usiz
     fs::create_dir_all(stage.join("bin"))?;
     let dest = stage.join("bin/oneios-tool");
     checked(
-        Command::new(ndk.bin.join("llvm-strip"))
-            .args(["--strip-all", "-o"])
-            .arg(&dest)
-            .arg(&source),
+        Command::new(ndk.bin.join("llvm-strip")).args(["--strip-all", "-o"]).arg(&dest).arg(&source),
         "strip phone oneios-tool",
     )?;
     let headers = stdout(
-        Command::new(ndk.bin.join("llvm-readelf"))
-            .args(["-h", "-l", "-S"])
-            .arg(&dest),
+        Command::new(ndk.bin.join("llvm-readelf")).args(["-h", "-l", "-S"]).arg(&dest),
         "read phone oneios-tool",
     )?;
-    if !headers
-        .lines()
-        .any(|line| line.contains("Type:") && line.split_whitespace().any(|word| word == "DYN"))
-    {
+    if !headers.lines().any(|line| line.contains("Type:") && line.split_whitespace().any(|word| word == "DYN")) {
         return fail("bin/oneios-tool is not a position-independent arm64 executable");
     }
     if !headers.contains("/system/bin/linker64") {
@@ -434,10 +369,7 @@ fn phone_tool(root: &Path, stage: &Path, version: &str, ndk: &Ndk, workers: usiz
         ".debug_loclists",
         ".debug_aranges",
     ] {
-        if headers
-            .lines()
-            .any(|line| line.split_whitespace().any(|word| word == section))
-        {
+        if headers.lines().any(|line| line.split_whitespace().any(|word| word == section)) {
             return fail("bin/oneios-tool still has a symbol table or debug sections");
         }
     }
@@ -451,8 +383,7 @@ fn catalogs(root: &Path, stage: &Path) -> Result<()> {
     let lib = stage.join("lib");
     let profiles = lib.join("profiles");
     fs::create_dir_all(&profiles)?;
-    let mut entries: Vec<_> =
-        fs::read_dir(root.join("profiles"))?.collect::<std::result::Result<_, _>>()?;
+    let mut entries: Vec<_> = fs::read_dir(root.join("profiles"))?.collect::<std::result::Result<_, _>>()?;
     entries.sort_by_key(|entry| entry.file_name());
     for entry in entries {
         let name = entry.file_name();
@@ -464,30 +395,16 @@ fn catalogs(root: &Path, stage: &Path) -> Result<()> {
         }
     }
     let switches = lib.join("switches.json");
-    let data = output(
-        Command::new(&tool).args(["switches", "--json"]),
-        "oneios-tool switches --json",
-    )?;
+    let data = output(Command::new(&tool).args(["switches", "--json"]), "oneios-tool switches --json")?;
     fs::write(&switches, data.stdout)?;
-    output(
-        Command::new(&tool)
-            .args(["switches", "--json", "--runtime"])
-            .arg(stage),
-        "read back lib/switches.json",
-    )?;
+    output(Command::new(&tool).args(["switches", "--json", "--runtime"]).arg(stage), "read back lib/switches.json")?;
     mode(&switches, 0o644)?;
     let devices = lib.join("devices.json");
-    let data = output(
-        Command::new(&tool).args(["devices", "--json"]),
-        "oneios-tool devices --json",
-    )?;
+    let data = output(Command::new(&tool).args(["devices", "--json"]), "oneios-tool devices --json")?;
     fs::write(&devices, data.stdout)?;
     mode(&devices, 0o644)?;
     let checks = lib.join("checks.json");
-    let data = output(
-        Command::new(&tool).args(["checks", "--json"]),
-        "oneios-tool checks --json",
-    )?;
+    let data = output(Command::new(&tool).args(["checks", "--json"]), "oneios-tool checks --json")?;
     fs::write(&checks, data.stdout)?;
     mode(&checks, 0o644)?;
     for build in oneios_phone::kb::BUILDS {
@@ -524,15 +441,11 @@ fn walk_files(root: &Path) -> Result<Vec<String>> {
             if meta.is_dir() {
                 walk(base, &path, out)?;
             } else {
-                let relative = path
-                    .strip_prefix(base)
-                    .map_err(|error| Failure::new(error.to_string()))?;
+                let relative = path.strip_prefix(base).map_err(|error| Failure::new(error.to_string()))?;
                 out.push(
                     relative
                         .to_str()
-                        .ok_or_else(|| {
-                            Failure::new(format!("{}: path is not UTF-8", relative.display()))
-                        })?
+                        .ok_or_else(|| Failure::new(format!("{}: path is not UTF-8", relative.display())))?
                         .to_owned(),
                 );
             }
@@ -548,10 +461,8 @@ fn walk_files(root: &Path) -> Result<Vec<String>> {
 }
 
 fn read_json(path: &Path) -> Result<Value> {
-    let data =
-        fs::read(path).map_err(|error| Failure::new(format!("{}: {error}", path.display())))?;
-    serde_json::from_slice(&data)
-        .map_err(|error| Failure::new(format!("{}: {error}", path.display())))
+    let data = fs::read(path).map_err(|error| Failure::new(format!("{}: {error}", path.display())))?;
+    serde_json::from_slice(&data).map_err(|error| Failure::new(format!("{}: {error}", path.display())))
 }
 
 fn json_string<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
@@ -560,9 +471,7 @@ fn json_string<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
 
 fn build_id(record: &Path) -> Result<String> {
     let json = read_json(record)?;
-    Ok(json_string(&json, "build_id")
-        .unwrap_or_default()
-        .to_owned())
+    Ok(json_string(&json, "build_id").unwrap_or_default().to_owned())
 }
 
 fn kernel(root: &Path, stage: &Path) -> Result<bool> {
@@ -571,15 +480,9 @@ fn kernel(root: &Path, stage: &Path) -> Result<bool> {
     let kernel = dir.join("xnu.macho");
     let record = dir.join("xnu.macho.build.json");
     let releasable_false = kernel.is_file()
-        && read_json(&record)
-            .ok()
-            .and_then(|value| value.get("releasable").and_then(Value::as_bool))
-            == Some(false);
+        && read_json(&record).ok().and_then(|value| value.get("releasable").and_then(Value::as_bool)) == Some(false);
     let have = if releasable_false && !enabled("REQUIRE_KERNEL") {
-        println!(
-            "package: the kernel at {} is not releasable (see its build record): runtime only",
-            dir.display()
-        );
+        println!("package: the kernel at {} is not releasable (see its build record): runtime only", dir.display());
         false
     } else if kernel.is_file() {
         copy_file(&kernel, &stage.join("kernel/xnu.macho"))?;
@@ -599,10 +502,7 @@ fn kernel(root: &Path, stage: &Path) -> Result<bool> {
         let kernel = dir.join("xnu.macho");
         let record = dir.join("xnu.macho.build.json");
         if !kernel.is_file() || !record.is_file() {
-            return fail(format!(
-                "KERNEL_MORE_DIRS: {} holds no xnu.macho with its build record",
-                dir.display()
-            ));
+            return fail(format!("KERNEL_MORE_DIRS: {} holds no xnu.macho with its build record", dir.display()));
         }
         let value = read_json(&record)?;
         if value.get("releasable").and_then(Value::as_bool) != Some(true) {
@@ -614,44 +514,28 @@ fn kernel(root: &Path, stage: &Path) -> Result<bool> {
         let profile = json_string(&value, "profile").unwrap_or_default();
         let build = profile.rsplit('-').next().unwrap_or_default();
         if build.is_empty() || !build.bytes().all(|b| b.is_ascii_alphanumeric()) {
-            return fail(format!(
-                "KERNEL_MORE_DIRS: {}'s record names profile '{profile}'",
-                dir.display()
-            ));
+            return fail(format!("KERNEL_MORE_DIRS: {}'s record names profile '{profile}'", dir.display()));
         }
         let dest = stage.join("kernel").join(build);
         if dest.exists() {
-            return fail(format!(
-                "KERNEL_MORE_DIRS: a second kernel for build {build} ({})",
-                dir.display()
-            ));
+            return fail(format!("KERNEL_MORE_DIRS: a second kernel for build {build} ({})", dir.display()));
         }
         copy_file(&kernel, &dest.join("xnu.macho"))?;
         copy_file(&record, &dest.join("xnu.macho.build.json"))?;
         mode(&dest.join("xnu.macho"), 0o644)?;
         mode(&dest.join("xnu.macho.build.json"), 0o644)?;
-        println!(
-            "package: kernel for {build} {} (kernel/{build}/)",
-            build_id(&record)?
-        );
+        println!("package: kernel for {build} {} (kernel/{build}/)", build_id(&record)?);
     }
     Ok(have)
 }
 
 fn split_dirs(name: &str) -> Vec<PathBuf> {
-    setting(name)
-        .unwrap_or_default()
-        .to_string_lossy()
-        .split_whitespace()
-        .map(PathBuf::from)
-        .collect()
+    setting(name).unwrap_or_default().to_string_lossy().split_whitespace().map(PathBuf::from).collect()
 }
 
 fn pack_addon(stage: &Path, have_kernel: bool, addon: &Path, dest: &str) -> Result<()> {
     if !have_kernel {
-        return fail(format!(
-            "{dest} needs a kernel in the package (the boot addon is its sidecar)"
-        ));
+        return fail(format!("{dest} needs a kernel in the package (the boot addon is its sidecar)"));
     }
     let hashes = PathBuf::from(format!("{}.cdhashes", addon.display()));
     if !addon.is_file() || !hashes.is_file() {
@@ -692,32 +576,17 @@ fn pack_addon(stage: &Path, have_kernel: bool, addon: &Path, dest: &str) -> Resu
         count += 1;
     }
     if count == 0 {
-        return fail(format!(
-            "{} lists no CDHash: the plug-in's code would not be trusted",
-            hashes.display()
-        ));
+        return fail(format!("{} lists no CDHash: the plug-in's code would not be trusted", hashes.display()));
     }
     let dest_path = stage.join(dest);
     if dest_path.exists() {
-        return fail(format!(
-            "a second boot addon for {dest} ({})",
-            addon.display()
-        ));
+        return fail(format!("a second boot addon for {dest} ({})", addon.display()));
     }
     copy_file(addon, &dest_path)?;
-    copy_file(
-        &hashes,
-        &PathBuf::from(format!("{}.cdhashes", dest_path.display())),
-    )?;
+    copy_file(&hashes, &PathBuf::from(format!("{}.cdhashes", dest_path.display())))?;
     mode(&dest_path, 0o644)?;
-    mode(
-        &PathBuf::from(format!("{}.cdhashes", dest_path.display())),
-        0o644,
-    )?;
-    println!(
-        "package: boot addon {} bytes, {count} CDHashes ({dest})",
-        data.len()
-    );
+    mode(&PathBuf::from(format!("{}.cdhashes", dest_path.display())), 0o644)?;
+    println!("package: boot addon {} bytes, {count} CDHashes ({dest})", data.len());
     Ok(())
 }
 
@@ -726,12 +595,7 @@ fn source_pin(record: &Path, name: &str, default: &str) -> Result<String> {
         return Ok(default.to_owned());
     }
     let json = read_json(record)?;
-    Ok(json
-        .get("sources")
-        .and_then(|sources| sources.get(name))
-        .and_then(Value::as_str)
-        .unwrap_or(default)
-        .to_owned())
+    Ok(json.get("sources").and_then(|sources| sources.get(name)).and_then(Value::as_str).unwrap_or(default).to_owned())
 }
 
 fn reference(root: &Path, name: &str, kernel_pins: bool) -> (String, String) {
@@ -776,12 +640,7 @@ const METAL_LICENSES: &[&str] = &[
     "NativeMobileDisplay/LICENSE",
 ];
 
-fn append_license_files(
-    out: &mut String,
-    base: &Path,
-    relative: &str,
-    label_base: &Path,
-) -> Result<()> {
+fn append_license_files(out: &mut String, base: &Path, relative: &str, label_base: &Path) -> Result<()> {
     let path = base.join(relative);
     if !path.exists() {
         return fail(format!(
@@ -789,25 +648,13 @@ fn append_license_files(
             path.display()
         ));
     }
-    let mut files = if path.is_dir() {
-        walk_files(&path)?
-            .into_iter()
-            .map(|name| path.join(name))
-            .collect()
-    } else {
-        vec![path]
-    };
+    let mut files =
+        if path.is_dir() { walk_files(&path)?.into_iter().map(|name| path.join(name)).collect() } else { vec![path] };
     files.sort();
     for file in files {
-        let label = file
-            .strip_prefix(label_base)
-            .unwrap_or(&file)
-            .to_string_lossy();
+        let label = file.strip_prefix(label_base).unwrap_or(&file).to_string_lossy();
         out.push_str(&format!("\n==== {label}\n\n"));
-        out.push_str(
-            &fs::read_to_string(&file)
-                .map_err(|error| Failure::new(format!("{}: {error}", file.display())))?,
-        );
+        out.push_str(&fs::read_to_string(&file).map_err(|error| Failure::new(format!("{}: {error}", file.display())))?);
     }
     Ok(())
 }
@@ -834,10 +681,7 @@ fn metal_notice(root: &Path, guest: &Path, metal: &Path) -> Result<()> {
 fn validate_metal_dir(dir: &Path, prefix: &str) -> Result<(PathBuf, PathBuf)> {
     let bundle = dir.join("NativeAdrenoMetal.bundle");
     let record = dir.join("NativeAdrenoMetal.build.json");
-    if !bundle.join(ENT_NB).is_file()
-        || !bundle.join("oneios-target").is_file()
-        || !record.is_file()
-    {
+    if !bundle.join(ENT_NB).is_file() || !bundle.join("oneios-target").is_file() || !record.is_file() {
         return fail(format!("{prefix}{} holds no whole NativeAdrenoMetal.bundle (NativeAdrenoMetal, oneios-target) with NativeAdrenoMetal.build.json beside it (userland/metal/build.sh)", dir.display()));
     }
     Ok((bundle, record))
@@ -850,17 +694,10 @@ fn guests(root: &Path, stage: &Path, have_kernel: bool) -> Result<bool> {
     let have_metal = if let Some(metal) = &metal {
         let (bundle, _) = validate_metal_dir(metal, "METAL_DIR=")?;
         copy_tree(&bundle, &guest.join("NativeAdrenoMetal.bundle"))?;
-        copy_file(
-            &metal.join("NativeAdrenoMetal.build.json"),
-            &guest.join("NativeAdrenoMetal.build.json"),
-        )?;
+        copy_file(&metal.join("NativeAdrenoMetal.build.json"), &guest.join("NativeAdrenoMetal.build.json"))?;
         metal_notice(root, &guest, metal)?;
         let target = fs::read_to_string(bundle.join("oneios-target"))?;
-        println!(
-            "package: Metal plug-in for {} from {}",
-            target.trim_end(),
-            metal.display()
-        );
+        println!("package: Metal plug-in for {} from {}", target.trim_end(), metal.display());
         true
     } else if enabled("REQUIRE_METAL") {
         return fail("REQUIRE_METAL=1 and no METAL_DIR (userland/metal/build.sh's output folder)");
@@ -894,26 +731,14 @@ fn guests(root: &Path, stage: &Path, have_kernel: bool) -> Result<bool> {
         let target = fs::read_to_string(bundle.join("oneios-target"))?;
         let target = target.trim_end_matches('\n');
         let Some((device, build)) = target.split_once(' ') else {
-            return fail(format!(
-                "{}/oneios-target says '{target}', not '<device> <build>'",
-                bundle.display()
-            ));
+            return fail(format!("{}/oneios-target says '{target}', not '<device> <build>'", bundle.display()));
         };
-        if device.is_empty()
-            || build.is_empty()
-            || !build.bytes().all(|b| b.is_ascii_alphanumeric())
-        {
-            return fail(format!(
-                "{}/oneios-target says '{target}', not '<device> <build>'",
-                bundle.display()
-            ));
+        if device.is_empty() || build.is_empty() || !build.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return fail(format!("{}/oneios-target says '{target}', not '<device> <build>'", bundle.display()));
         }
         let dest = guest.join(build);
         if dest.exists() {
-            return fail(format!(
-                "METAL_MORE_DIRS: a second bundle for build {build} ({})",
-                dir.display()
-            ));
+            return fail(format!("METAL_MORE_DIRS: a second bundle for build {build} ({})", dir.display()));
         }
         let default_record = metal.as_ref().unwrap().join("NativeAdrenoMetal.build.json");
         for name in METAL_SOURCES {
@@ -923,17 +748,11 @@ fn guests(root: &Path, stage: &Path, have_kernel: bool) -> Result<bool> {
         }
         copy_tree(&bundle, &dest.join("NativeAdrenoMetal.bundle"))?;
         copy_file(&record, &dest.join("NativeAdrenoMetal.build.json"))?;
-        println!(
-            "package: Metal plug-in for {target} from {} (lib/guest/{build}/)",
-            dir.display()
-        );
+        println!("package: Metal plug-in for {target} from {} (lib/guest/{build}/)", dir.display());
         let camera = dir.join("camera/H9ISP.mediacapture");
         if camera.is_file() {
             copy_file(&camera, &dest.join("camera/H9ISP.mediacapture"))?;
-            println!(
-                "package: capture plug-in for {target} from {}/camera",
-                dir.display()
-            );
+            println!("package: capture plug-in for {target} from {}/camera", dir.display());
         }
     }
     if enabled("METAL_BOOT_ADDON") {
@@ -941,20 +760,11 @@ fn guests(root: &Path, stage: &Path, have_kernel: bool) -> Result<bool> {
             return fail("METAL_BOOT_ADDON=1 without METAL_DIR");
         };
         if !stage.join("kernel/gpuaddon").exists() {
-            pack_addon(
-                stage,
-                have_kernel,
-                &metal.join("NativeAdrenoMetal.gpuaddon"),
-                "kernel/gpuaddon",
-            )?;
+            pack_addon(stage, have_kernel, &metal.join("NativeAdrenoMetal.gpuaddon"), "kernel/gpuaddon")?;
         }
         for dir in &more {
             let target = fs::read_to_string(dir.join("NativeAdrenoMetal.bundle/oneios-target"))?;
-            let build = target
-                .trim_end()
-                .split_once(' ')
-                .map(|(_, build)| build)
-                .unwrap_or_default();
+            let build = target.trim_end().split_once(' ').map(|(_, build)| build).unwrap_or_default();
             pack_addon(
                 stage,
                 have_kernel,
@@ -970,9 +780,7 @@ fn guests(root: &Path, stage: &Path, have_kernel: bool) -> Result<bool> {
 fn metal_a56(root: &Path, guest: &Path) -> Result<()> {
     let Some(dir) = path_setting("METAL_AMD_DIR") else {
         if enabled("REQUIRE_METAL_AMD") {
-            return fail(
-                "REQUIRE_METAL_AMD=1 and no METAL_AMD_DIR (userland/metal-amd's output folder)",
-            );
+            return fail("REQUIRE_METAL_AMD=1 and no METAL_AMD_DIR (userland/metal-amd's output folder)");
         }
         return Ok(());
     };
@@ -982,21 +790,21 @@ fn metal_a56(root: &Path, guest: &Path) -> Result<()> {
         || !metal.join("libOneiOSRadeonAir.dylib").is_file()
         || !metal.join("oneios-target").is_file()
     {
-        return fail(format!("METAL_AMD_DIR={} holds no whole OneiOSRadeonMetal.bundle (userland/metal-amd/air/build.sh plugin)", dir.display()));
+        return fail(format!(
+            "METAL_AMD_DIR={} holds no whole OneiOSRadeonMetal.bundle (userland/metal-amd/air/build.sh plugin)",
+            dir.display()
+        ));
     }
     if !gl.join("OneiOSRadeonGL").is_file() || !gl.join("oneios-target").is_file() {
-        return fail(format!("METAL_AMD_DIR={} holds no whole gl/OneiOSRadeonGL.bundle (userland/metal-amd/build.sh all)", dir.display()));
-    }
-    let target = fs::read_to_string(metal.join("oneios-target"))?
-        .trim_end()
-        .to_owned();
-    let gl_target = fs::read_to_string(gl.join("oneios-target"))?
-        .trim_end()
-        .to_owned();
-    if target != gl_target {
         return fail(format!(
-            "OneiOSRadeonGL.bundle is for {gl_target}, OneiOSRadeonMetal.bundle for {target}"
+            "METAL_AMD_DIR={} holds no whole gl/OneiOSRadeonGL.bundle (userland/metal-amd/build.sh all)",
+            dir.display()
         ));
+    }
+    let target = fs::read_to_string(metal.join("oneios-target"))?.trim_end().to_owned();
+    let gl_target = fs::read_to_string(gl.join("oneios-target"))?.trim_end().to_owned();
+    if target != gl_target {
+        return fail(format!("OneiOSRadeonGL.bundle is for {gl_target}, OneiOSRadeonMetal.bundle for {target}"));
     }
     copy_tree(&metal, &guest.join("OneiOSRadeonMetal.bundle"))?;
     copy_tree(&gl, &guest.join("OneiOSRadeonGL.bundle"))?;
@@ -1013,16 +821,10 @@ fn metal_a56(root: &Path, guest: &Path) -> Result<()> {
         &guest.join("OneiOSRadeonGL.bundle"),
         &guest.join("OneiOSRadeonGL.build.json"),
         &target,
-        &[
-            "mesa-droidvm".to_owned(),
-            format!("iOSPlus10={IOSPLUS10_PIN}"),
-        ],
+        &["mesa-droidvm".to_owned(), format!("iOSPlus10={IOSPLUS10_PIN}")],
     )
     .map_err(|error| Failure::new(error.to_string()))?;
-    println!(
-        "package: the A56's GPU plug-ins (Metal, OpenGL ES) for {target} from {}",
-        dir.display()
-    );
+    println!("package: the A56's GPU plug-ins (Metal, OpenGL ES) for {target} from {}", dir.display());
     let libdrm = dir.join("libdrm-2.4.133/amdgpu/amdgpu_bo.c");
     if !libdrm.is_file() {
         return fail(format!(
@@ -1041,12 +843,7 @@ fn metal_a56(root: &Path, guest: &Path) -> Result<()> {
     }
     out.push_str(&format!("  iOSPlus10 https://github.com/akshaynexus/iOSPlus10.git {IOSPLUS10_PIN} (NegroniGL, userland/negronigl)\n  libdrm https://dri.freedesktop.org/libdrm/libdrm-2.4.133.tar.xz (2.4.133, Mesa's subprojects/libdrm.wrap)\n\nMesa (radeonsi, ACO, the amdgpu virtio context, Gallium) is MIT and the licences of its LICENSING.md; Jesvi-iOS's\nAIR frontend and Metal device (outside its xnu/) MIT; iOSPlus10's NegroniGL MIT; libdrm MIT. The corresponding\nsource is at the URLs and commits above. Their licence texts follow.\n"));
     let external = root.join("external");
-    for relative in [
-        "mesa-droidvm/LICENSING.md",
-        "mesa-droidvm/licenses",
-        "Jesvi-iOS/LICENSE",
-        "Jesvi-iOS/NOTICE",
-    ] {
+    for relative in ["mesa-droidvm/LICENSING.md", "mesa-droidvm/licenses", "Jesvi-iOS/LICENSE", "Jesvi-iOS/NOTICE"] {
         append_license_files(&mut out, &external, relative, &external)?;
     }
     for relative in ["userland/metal-amd/NOTICE", "userland/metal-amd/gl/NOTICE"] {
@@ -1064,12 +861,28 @@ fn metal_a56(root: &Path, guest: &Path) -> Result<()> {
     Ok(())
 }
 
+fn ikernel_gpu_staged_items(stage: &Path) -> Vec<&'static str> {
+    let mut items = Vec::new();
+    for path in
+        ["lib/libreims_vgpu.so", "bin/reims-vgpu-compile", "bin/libidroid_vulkan.so", "lib/libvulkan_freedreno.so"]
+    {
+        if stage.join(path).is_file() {
+            items.push(path);
+        }
+    }
+    if stage.join("lib/guest/reims-graphics.bundle").is_dir() {
+        items.push("lib/guest/reims-graphics.bundle");
+    }
+    items
+}
+
 fn notices(
     root: &Path,
     stage: &Path,
     version: &str,
     have_metal: bool,
     have_kernel: bool,
+    with_ikernel: bool,
 ) -> Result<()> {
     let mut notice = format!("OneiOS runtime {version} (https://github.com/akshaynexus/OneiOS)\n\nThis package holds OneiOS's own code and builds only. It holds no Apple firmware: the iOS image set is\nbuilt by its owner from Apple's restore files and is never part of a release.\n");
     if have_metal {
@@ -1077,6 +890,29 @@ fn notices(
     }
     if have_kernel {
         notice.push_str(&fs::read_to_string(root.join("kernel/NOTICE.kernel"))?);
+    }
+    notice.push_str("\nxnuhost includes the AWDL core from https://github.com/brunostjohn/ios-on-switch-lmao\nand OneiOS's drivers/net/awdl (BSD-2-Clause-Patent).\n\n");
+    notice.push_str(include_str!("../../../../../drivers/net/awdl/LICENSE"));
+    if with_ikernel {
+        notice.push_str("\nbin/ikernel and bin/ikernel-gpuhost are GPL-3.0-or-later ports of tiann/iDroid.\nTheir source is in runtime/ikernel and runtime/ikernel-gpuhost in the OneiOS repository.\nSee LICENSE.ikernel for the license text.\n");
+        notice.push_str(&format!(
+            "\n{}/ contains the iDroid audio driver, camera provider and DNS bridge (GPL-3.0-or-later, LICENSE.ikernel).\n\
+             The sources are at {}/tree/{}/guest with OneiOS adaptations in tools/oneios-tool/crates/oneios-tool/src/build_ikernel_guest.rs.\n\
+             The OneiOS GPS bridge is built from userland/ikernel-gpsd (LICENSE).\n",
+            pack::IKERNEL_GUEST, crate::build_ikernel::IDROID_URL, crate::build_ikernel::IDROID_COMMIT,
+        ));
+        copy_file(&root.join("runtime/ikernel/LICENSE"), &stage.join("LICENSE.ikernel"))?;
+        let gpu_items = ikernel_gpu_staged_items(stage);
+        if !gpu_items.is_empty() || stage.join("lib/LICENSES.ikernel-gpu.txt").is_file() {
+            notice.push_str(&format!(
+                "\nThe staged iKernel GPU stack ({}) is built from the pinned iDroid\ngpu/sources.lock and gpu/patches series (reims-vgpu, metal2vulkan, libadrenotools, Mesa Turnip;\ndocs/port-handoff/gpu-patches.md).",
+                gpu_items.join(", ")
+            ));
+            if stage.join("lib/LICENSES.ikernel-gpu.txt").is_file() {
+                notice.push_str("\nDriver and library license notices are in lib/LICENSES.ikernel-gpu.txt.");
+            }
+            notice.push('\n');
+        }
     }
     fs::write(stage.join("NOTICE"), notice)?;
     let license = root.join("LICENSE");
@@ -1104,10 +940,7 @@ fn validate_binaries(stage: &Path) -> Result<()> {
         if entry.file_type()?.is_file() {
             mode(&entry.path(), 0o755)?;
             if !binary_kind(&entry.path())? {
-                return fail(format!(
-                    "{} is not an arm64 ELF or a script",
-                    entry.path().display()
-                ));
+                return fail(format!("{} is not an arm64 ELF or a script", entry.path().display()));
             }
         }
     }
@@ -1116,9 +949,7 @@ fn validate_binaries(stage: &Path) -> Result<()> {
         if !stage.join("bin/liboneios-display.so").is_file()
             || fs::read(&dex).ok().as_deref().map(|data| data.get(..4)) != Some(Some(b"dex\n"))
         {
-            return fail(
-                "bin/oneios-display without bin/liboneios-display.so or lib/oneios-display.dex",
-            );
+            return fail("bin/oneios-display without bin/liboneios-display.so or lib/oneios-display.dex");
         }
     }
     Ok(())
@@ -1126,9 +957,27 @@ fn validate_binaries(stage: &Path) -> Result<()> {
 
 fn validate_gunyah(stage: &Path, with_gunyah: bool) -> Result<()> {
     if with_gunyah && !executable(&stage.join("bin/oneios-gunyah")) {
-        return fail("--with-gunyah requires bin/oneios-gunyah to be staged (missing runtime/gunyah/Cargo.toml or GUNYAH_BIN)");
+        return fail(
+            "--with-gunyah requires bin/oneios-gunyah to be staged (missing runtime/gunyah/Cargo.toml or GUNYAH_BIN)",
+        );
     }
     Ok(())
+}
+
+fn validate_ikernel(stage: &Path, with_ikernel: bool) -> Result<()> {
+    if !with_ikernel {
+        return Ok(());
+    }
+    for bin in ["bin/ikernel", "bin/ikernel-gpuhost"] {
+        if !executable(&stage.join(bin)) {
+            return fail(format!("--with-ikernel requires {bin} to be staged"));
+        }
+    }
+    if !stage.join("LICENSE.ikernel").is_file() {
+        return fail("--with-ikernel requires LICENSE.ikernel to be staged");
+    }
+    crate::build_ikernel::validate_gpu_stack(stage).map_err(Failure::new)?;
+    pack::check_ikernel_guest(&stage.join(pack::IKERNEL_GUEST)).map_err(pack_error)
 }
 
 fn elf_check(root: &Path, stage: &Path, ndk: &Ndk) -> Result<()> {
@@ -1151,17 +1000,12 @@ fn pack_error(error: pack::Stop) -> Failure {
 }
 
 fn sha256(path: &Path) -> Result<String> {
-    oneios_common::sha256_file(path)
-        .map(|(_, hash)| hash)
-        .map_err(|error| Failure::new(format!("{error:#}")))
+    oneios_common::sha256_file(path).map(|(_, hash)| hash).map_err(|error| Failure::new(format!("{error:#}")))
 }
 
 fn write_sum(out: &Path, name: &str) -> Result<String> {
     let hash = sha256(&out.join(name))?;
-    fs::write(
-        out.join(format!("{name}.sha256")),
-        format!("{hash}  {name}\n"),
-    )?;
+    fs::write(out.join(format!("{name}.sha256")), format!("{hash}  {name}\n"))?;
     Ok(hash)
 }
 
@@ -1169,23 +1013,14 @@ fn source_epoch(root: &Path) -> Result<String> {
     if let Some(epoch) = setting("SOURCE_DATE_EPOCH") {
         return Ok(epoch.to_string_lossy().into_owned());
     }
-    Ok(stdout(
-        Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args(["log", "-1", "--format=%ct"]),
-        "git commit time",
-    )?
-    .trim()
-    .to_owned())
+    Ok(stdout(Command::new("git").arg("-C").arg(root).args(["log", "-1", "--format=%ct"]), "git commit time")?
+        .trim()
+        .to_owned())
 }
 
-fn package(root: &Path, version: &str, with_gunyah: bool) -> Result<()> {
+fn package(root: &Path, version: &str, with_gunyah: bool, with_ikernel: bool) -> Result<()> {
     if !valid_version(version) {
-        return Err(Failure {
-            message: format!("usage: expected N.N.N or N.N.N-suffix; got '{version}'"),
-            code: 2,
-        });
+        return Err(Failure { message: format!("usage: expected N.N.N or N.N.N-suffix; got '{version}'"), code: 2 });
     }
     require_program("zstd")?;
     require_program("git")?;
@@ -1208,15 +1043,13 @@ fn package(root: &Path, version: &str, with_gunyah: bool) -> Result<()> {
         let tool_workers = workers / 2;
         std::thread::scope(|scope| {
             let phone = scope.spawn(|| phone_tool(&root, &stage, version, &ndk, tool_workers));
-            let runtime = runtime_stage(&root, &stage, with_gunyah, runtime_workers);
-            let phone = phone
-                .join()
-                .map_err(|_| Failure::new("phone tool worker panicked"))?;
+            let runtime = runtime_stage(&root, &stage, with_gunyah, with_ikernel, runtime_workers);
+            let phone = phone.join().map_err(|_| Failure::new("phone tool worker panicked"))?;
             phone?;
             runtime
         })?
     } else {
-        let placeholder = runtime_stage(&root, &stage, with_gunyah, workers)?;
+        let placeholder = runtime_stage(&root, &stage, with_gunyah, with_ikernel, workers)?;
         phone_tool(&root, &stage, version, &ndk, workers)?;
         placeholder
     };
@@ -1232,19 +1065,13 @@ fn package(root: &Path, version: &str, with_gunyah: bool) -> Result<()> {
     scripts(&root, &stage)?;
     let have_kernel = kernel(&root, &stage)?;
     let have_metal = guests(&root, &stage, have_kernel)?;
-    notices(&root, &stage, version, have_metal, have_kernel)?;
+    notices(&root, &stage, version, have_metal, have_kernel, with_ikernel)?;
     validate_gunyah(&stage, with_gunyah)?;
+    validate_ikernel(&stage, with_ikernel)?;
     elf_check(&root, &stage, &ndk)?;
     job::step("runtime manifest");
-    let commit = stdout(
-        Command::new("git")
-            .arg("-C")
-            .arg(&root)
-            .args(["rev-parse", "HEAD"]),
-        "git commit",
-    )?
-    .trim()
-    .to_owned();
+    let commit =
+        stdout(Command::new("git").arg("-C").arg(&root).args(["rev-parse", "HEAD"]), "git commit")?.trim().to_owned();
     let dirty = stdout(
         Command::new("git").arg("-C").arg(&root).args([
             "status",
@@ -1256,9 +1083,8 @@ fn package(root: &Path, version: &str, with_gunyah: bool) -> Result<()> {
         ]),
         "git status",
     )?;
-    let min_fork = fs::read_to_string(root.join("runtime/package/min-oneos-fork"))?
-        .split_whitespace()
-        .collect::<String>();
+    let min_fork =
+        fs::read_to_string(root.join("runtime/package/min-oneos-fork"))?.split_whitespace().collect::<String>();
     pack::manifest(
         &stage,
         version,
@@ -1270,44 +1096,26 @@ fn package(root: &Path, version: &str, with_gunyah: bool) -> Result<()> {
     .map_err(pack_error)?;
     job::step("runtime archive");
     let mut members = vec!["runtime.json".to_owned()];
-    members.extend(
-        walk_files(&stage)?
-            .into_iter()
-            .filter(|path| path != "runtime.json"),
-    );
+    members.extend(walk_files(&stage)?.into_iter().filter(|path| path != "runtime.json"));
     let list = work.join("members");
     fs::write(&list, members.join("\n") + "\n")?;
     let tar = work.join(format!("{name}.tar"));
     pack::archive(&stage, &list, &epoch, &tar).map_err(pack_error)?;
     let archive = out.join(format!("{name}.tar.zst"));
     checked(
-        Command::new("zstd")
-            .args(["-q", "-19", "-f", "-o"])
-            .arg(&archive)
-            .arg(&tar),
+        Command::new("zstd").args(["-q", "-19", &format!("-T{workers}"), "-f", "-o"]).arg(&archive).arg(&tar),
         "zstd runtime package",
     )?;
     let archive_hash = write_sum(&out, &format!("{name}.tar.zst"))?;
-    copy_file(
-        &stage.join("runtime.json"),
-        &out.join(format!("{name}.runtime.json")),
-    )?;
+    copy_file(&stage.join("runtime.json"), &out.join(format!("{name}.runtime.json")))?;
     let tool_name = format!("oneios-tool-{version}-android-arm64");
     copy_file(&stage.join("bin/oneios-tool"), &out.join(&tool_name))?;
     mode(&out.join(&tool_name), 0o755)?;
     let tool_hash = write_sum(&out, &tool_name)?;
     fs::remove_dir_all(&scratch.0)?;
-    println!(
-        "package: {} ({} bytes)",
-        archive.display(),
-        archive.metadata()?.len()
-    );
+    println!("package: {} ({} bytes)", archive.display(), archive.metadata()?.len());
     println!("{archive_hash}  {name}.tar.zst");
-    println!(
-        "package: {} ({} bytes)",
-        out.join(&tool_name).display(),
-        out.join(&tool_name).metadata()?.len()
-    );
+    println!("package: {} ({} bytes)", out.join(&tool_name).display(), out.join(&tool_name).metadata()?.len());
     println!("{tool_hash}  {tool_name}");
     io::stdout().flush()?;
     Ok(())
@@ -1315,10 +1123,7 @@ fn package(root: &Path, version: &str, with_gunyah: bool) -> Result<()> {
 
 fn standalone_phone_tool(root: &Path, version: &str, stage: &Path) -> Result<()> {
     if !valid_version(version) {
-        return Err(Failure {
-            message: format!("invalid version '{version}'"),
-            code: 2,
-        });
+        return Err(Failure { message: format!("invalid version '{version}'"), code: 2 });
     }
     let ndk = ndk()?;
     fs::create_dir_all(stage.join("bin"))?;
@@ -1332,6 +1137,7 @@ fn standalone_phone_tool(root: &Path, version: &str, stage: &Path) -> Result<()>
 
 pub fn run(root: &Path, args: &[String]) -> i32 {
     let mut with_gunyah = enabled("WITH_GUNYAH");
+    let mut with_ikernel = enabled("WITH_IKERNEL");
     let mut literal = false;
     let mut words = Vec::new();
     for arg in args {
@@ -1341,6 +1147,7 @@ pub fn run(root: &Path, args: &[String]) -> i32 {
                 return 0;
             }
             "--with-gunyah" if !literal => with_gunyah = true,
+            "--with-ikernel" if !literal => with_ikernel = true,
             "--" if !literal => literal = true,
             option if !literal && option.starts_with('-') => {
                 eprintln!("{USAGE}");
@@ -1350,15 +1157,13 @@ pub fn run(root: &Path, args: &[String]) -> i32 {
         }
     }
     let result = match words.as_slice() {
-        ["runtime", stage] => {
-            runtime_stage(root, Path::new(stage), with_gunyah, jobs()).map(|_| ())
-        }
-        ["phone-tool", version, stage] if !with_gunyah => {
+        ["runtime", stage] => runtime_stage(root, Path::new(stage), with_gunyah, with_ikernel, jobs()).map(|_| ()),
+        ["phone-tool", version, stage] if !with_gunyah && !with_ikernel => {
             standalone_phone_tool(root, version, Path::new(stage))
         }
-        ["catalogs", stage] if !with_gunyah => catalogs(root, Path::new(stage)),
-        [version] => package(root, version, with_gunyah),
-        ["all", version] => package(root, version, with_gunyah),
+        ["catalogs", stage] if !with_gunyah && !with_ikernel => catalogs(root, Path::new(stage)),
+        [version] => package(root, version, with_gunyah, with_ikernel),
+        ["all", version] => package(root, version, with_gunyah, with_ikernel),
         _ => {
             eprintln!("{USAGE}");
             return 2;
@@ -1379,23 +1184,193 @@ pub fn run(root: &Path, args: &[String]) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::valid_version;
+    use super::*;
 
     #[test]
     fn versions_match_the_release_rule() {
         for good in ["0.1.0", "10.20.30-dev", "0.1.0-rc.1"] {
             assert!(valid_version(good), "{good}");
         }
-        for bad in [
-            "",
-            "v0.1.0",
-            "1.2",
-            "1.2.3.4",
-            "1.2.3-",
-            "1.2.3-rc_1",
-            "1.2.3-.rc1",
-        ] {
+        for bad in ["", "v0.1.0", "1.2", "1.2.3.4", "1.2.3-", "1.2.3-rc_1", "1.2.3-.rc1"] {
             assert!(!valid_version(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn ikernel_package_rejects_ports_without_gpu() {
+        let dir = std::env::temp_dir().join(format!("oneios-pkg-ikernel-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("root");
+        let stage = dir.join("stage");
+        fs::create_dir_all(root.join("runtime/ikernel")).unwrap();
+        fs::write(root.join("runtime/ikernel/LICENSE"), b"GNU GENERAL PUBLIC LICENSE\n").unwrap();
+        fs::write(root.join("LICENSE"), b"MIT License\n").unwrap();
+        fs::create_dir_all(stage.join("bin")).unwrap();
+
+        let mut elf = [0u8; 64];
+        elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        elf[16..18].copy_from_slice(&2u16.to_le_bytes());
+        elf[18..20].copy_from_slice(&183u16.to_le_bytes());
+        elf[24] = 1;
+        for bin in ["xnuhost", "ikernel", "ikernel-gpuhost"] {
+            let p = stage.join("bin").join(bin);
+            fs::write(&p, elf).unwrap();
+            mode(&p, 0o755).unwrap();
+        }
+
+        validate_binaries(&stage).unwrap();
+        notices(&root, &stage, "0.0.0-dev", false, false, true).unwrap();
+        assert!(validate_ikernel(&stage, true).unwrap_err().message.contains("libreims_vgpu.so"));
+        validate_ikernel(&stage, false).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ikernel_guest_requires_the_complete_matching_signed_services() {
+        use oneios_testkit::fixture::signed_macho;
+
+        let stage = std::env::temp_dir().join(format!("oneios-pkg-v54-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&stage);
+        let stage = job::temp(stage);
+        let guest = stage.path().join(pack::IKERNEL_GUEST);
+        crate::build_ikernel::write_test_guest(&guest);
+        pack::check(stage.path()).unwrap();
+        let rejected = |expected: &str| {
+            let err = pack::check(stage.path()).unwrap_err();
+            assert!(matches!(&err, pack::Stop::Refused(s) if s.contains(expected)), "{err:?}");
+        };
+        let extra = guest.join("usr/libexec/test-only");
+        fs::write(&extra, b"test").unwrap();
+        rejected("unexpected iKernel guest file");
+        fs::remove_file(&extra).unwrap();
+        let gpsd = guest.join("usr/libexec/ikernel-gpsd");
+        let original = fs::read(&gpsd).unwrap();
+        let marker = b"com.apple.gpsd.ikernel";
+        fs::write(&gpsd, signed_macho("com.apple.gpsd", 2, false, marker).0).unwrap();
+        rejected("not signed ad hoc");
+        fs::write(&gpsd, signed_macho("com.apple.gpsd", 2, true, b"other daemon").0).unwrap();
+        rejected("service marker");
+        fs::write(&gpsd, signed_macho("com.apple.gpsd", 6, true, marker).0).unwrap();
+        rejected("filetype");
+        fs::write(&gpsd, signed_macho("com.apple.other", 2, true, marker).0).unwrap();
+        rejected("signed as 'com.apple.gpsd'");
+        let mut arm64 = original.clone();
+        arm64[8..12].fill(0);
+        fs::write(&gpsd, arm64).unwrap();
+        rejected("arm64e");
+        fs::write(&gpsd, original).unwrap();
+        let dns = guest.join("usr/libexec/idroid-dns");
+        fs::write(&dns, signed_macho("idroid-dns", 2, true, b"old DNS listener").0).unwrap();
+        rejected("service marker");
+        fs::remove_file(dns).unwrap();
+        rejected("missing or invalid");
+    }
+
+    #[test]
+    fn ikernel_gpu_stack_stages_and_passes_manifest_and_archive() {
+        let dir = std::env::temp_dir().join(format!("oneios-pkg-ikernel-gpu-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("root");
+        let ikernel_out = dir.join("ikernel-out");
+        let stage = dir.join("stage");
+        fs::create_dir_all(root.join("runtime/ikernel")).unwrap();
+        fs::write(root.join("runtime/ikernel/LICENSE"), b"GNU GENERAL PUBLIC LICENSE\n").unwrap();
+        fs::write(root.join("LICENSE"), b"MIT License\n").unwrap();
+        fs::create_dir_all(stage.join("bin")).unwrap();
+        fs::create_dir_all(ikernel_out.join("bin")).unwrap();
+        fs::create_dir_all(ikernel_out.join("gpu/lib")).unwrap();
+        fs::create_dir_all(ikernel_out.join("gpu/bin")).unwrap();
+        fs::create_dir_all(ikernel_out.join("gpu/driver")).unwrap();
+        let bundle = ikernel_out.join("guest/System/Library/Extensions/reims-graphics.bundle");
+        fs::create_dir_all(&bundle).unwrap();
+
+        let mut elf = [0u8; 64];
+        elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        elf[16..18].copy_from_slice(&2u16.to_le_bytes());
+        elf[18..20].copy_from_slice(&183u16.to_le_bytes());
+        elf[24] = 1;
+
+        let mut so = [0u8; 64];
+        so[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        so[16..18].copy_from_slice(&3u16.to_le_bytes());
+        so[18..20].copy_from_slice(&183u16.to_le_bytes());
+
+        fs::write(stage.join("bin/xnuhost"), elf).unwrap();
+        mode(&stage.join("bin/xnuhost"), 0o755).unwrap();
+        fs::write(ikernel_out.join("bin/ikernel"), elf).unwrap();
+        fs::write(ikernel_out.join("bin/ikernel-gpuhost"), elf).unwrap();
+        fs::write(ikernel_out.join("gpu/bin/reims-vgpu-compile"), elf).unwrap();
+        fs::write(ikernel_out.join("gpu/lib/libreims_vgpu.so"), so).unwrap();
+        fs::write(ikernel_out.join("gpu/driver/libidroid_vulkan.so"), so).unwrap();
+        for hook in crate::build_ikernel::ADRENOTOOLS_HOOK_LIBS {
+            fs::write(ikernel_out.join("gpu/driver").join(hook), so).unwrap();
+        }
+        fs::write(ikernel_out.join("gpu/driver/libvulkan_freedreno.so"), so).unwrap();
+        fs::write(ikernel_out.join("gpu/driver/LICENSES.txt"), b"Mesa Turnip MIT\n").unwrap();
+        fs::write(
+            bundle.join("reims-graphics"),
+            oneios_testkit::fixture::signed_macho("org.reims.graphics", 8, true, b"bundle").0,
+        )
+        .unwrap();
+        fs::write(bundle.join("Info.plist"), b"<plist/>").unwrap();
+        fs::write(bundle.join("wire-version-3"), b"").unwrap();
+
+        crate::build_ikernel::write_test_guest(&ikernel_out.join("guest"));
+        crate::build_ikernel::stage_runtime_from_dir(&root, &ikernel_out, &stage).unwrap();
+        validate_binaries(&stage).unwrap();
+        notices(&root, &stage, "0.0.0-dev", false, false, true).unwrap();
+        validate_ikernel(&stage, true).unwrap();
+        pack::manifest(&stage, "0.0.0-dev", "deadbeef", "0", "1", "0").unwrap();
+
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(stage.join("runtime.json")).unwrap()).unwrap();
+        let files = manifest["files"].as_array().unwrap();
+        let has = |path: &str, want_mode: &str| files.iter().any(|f| f["path"] == path && f["mode"] == want_mode);
+        assert!(has("bin/xnuhost", "0755"));
+        assert!(has("bin/ikernel", "0755"));
+        assert!(has("bin/ikernel-gpuhost", "0755"));
+        assert!(has("bin/reims-vgpu-compile", "0755"));
+        assert!(has("bin/libidroid_vulkan.so", "0755"));
+        for hook in crate::build_ikernel::ADRENOTOOLS_HOOK_LIBS {
+            assert!(has(&format!("bin/{hook}"), "0755"));
+        }
+        assert!(has("lib/guest/reims-graphics.build.json", "0644"));
+        let record: Value =
+            serde_json::from_slice(&fs::read(stage.join("lib/guest/reims-graphics.build.json")).unwrap()).unwrap();
+        assert_eq!(record["bundle"], "reims-graphics.bundle");
+        assert!(has("lib/libreims_vgpu.so", "0755"));
+        assert!(has("lib/libvulkan_freedreno.so", "0755"));
+        assert!(has("lib/guest/reims-graphics.bundle/reims-graphics", "0755"));
+        assert!(has("lib/guest/reims-graphics.bundle/Info.plist", "0644"));
+        assert!(has("lib/guest/reims-graphics.bundle/wire-version-3", "0644"));
+        let required = include_str!("../../../../../scripts/release/ikernel-members.txt");
+        for (name, mode) in pack::ikernel_guest_files() {
+            let path = format!("{}/{name}", pack::IKERNEL_GUEST);
+            assert!(path.len() <= 100 && required.lines().any(|member| member == path), "{path}");
+            assert!(has(&path, &format!("{mode:04o}")), "{path}");
+        }
+        assert!(has("lib/LICENSES.ikernel-gpu.txt", "0644"));
+        assert!(has("LICENSE.ikernel", "0644"));
+        assert!(has("NOTICE", "0644"));
+
+        let notice = fs::read_to_string(stage.join("NOTICE")).unwrap();
+        assert!(notice.contains("BSD-2-Clause-Patent"));
+        assert!(notice.contains("bin/ikernel and bin/ikernel-gpuhost are GPL-3.0-or-later"));
+        assert!(notice.contains("lib/libreims_vgpu.so"));
+        assert!(notice.contains("bin/libidroid_vulkan.so"));
+        assert!(notice.contains("lib/libvulkan_freedreno.so"));
+        assert!(notice.contains("lib/guest/reims-graphics.bundle"));
+        assert!(notice.contains(pack::IKERNEL_GUEST));
+        assert!(notice.contains("lib/LICENSES.ikernel-gpu.txt"));
+
+        let mut members = vec!["runtime.json".to_owned()];
+        members.extend(walk_files(&stage).unwrap().into_iter().filter(|p| p != "runtime.json"));
+        let list = dir.join("members");
+        fs::write(&list, members.join("\n") + "\n").unwrap();
+        let tar_path = dir.join("out.tar");
+        pack::archive(&stage, &list, "1700000000", &tar_path).unwrap();
+        assert!(tar_path.is_file() && tar_path.metadata().unwrap().len() > 0);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -20,7 +20,7 @@ fn str_of<'a>(n: &'a Node, name: &str) -> Option<&'a str> {
 }
 
 fn words(value: &[u8]) -> Vec<u64> {
-    value.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect()
+    value.as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c)).collect()
 }
 
 #[test]
@@ -362,8 +362,9 @@ fn machine_cameras_and_identity() {
     use DeviceKind::*;
     let t = machine_default().tree().unwrap();
     // the cameras: none without the camera device, whatever m.cameras says; with it /arm-io/isp camera-rear and
-    // camera-front (u32 1, no compatible), an empty /product/camera and /product unique-model CAMERA_MODEL ("OneiOSAP":
-    // in no AVGestalt table, so VirtualAudio builds no webcam subport); camera-model= gives another (V54AP: the iPhone's)
+    // camera-front (u32 1, no compatible), an empty /product/camera and /product unique-model CAMERA_MODEL
+    // ("ONEIOSV54AP": in no AVGestalt table, so VirtualAudio builds no webcam subport, and CommCenter parses it as
+    // V54AP does); camera-model= gives another (V54AP: the iPhone's)
     assert!(t.find("arm-io/isp").is_none() && t.find("product/camera").is_none());
     assert!(t.find("product").unwrap().get("unique-model").is_none());
     let mut c = machine_default();
@@ -377,7 +378,9 @@ fn machine_cameras_and_identity() {
     assert!(isp.get("compatible").is_none() && isp.get("device_type").is_none());
     let cam = ct.find("product/camera").unwrap();
     assert!(u32_of(cam, "flash") == Some(1) && cam.props.len() == 2 && cam.children.is_empty()); // name + flash (CAMERA_REAR)
-    assert!(str_of(ct.find("product").unwrap(), "unique-model") == Some("OneiOSAP") && CAMERA_MODEL == "OneiOSAP");
+    assert!(
+        str_of(ct.find("product").unwrap(), "unique-model") == Some("ONEIOSV54AP") && CAMERA_MODEL == "ONEIOSV54AP"
+    );
     // the identity: another number with the cameras; set in /chosen; the same whatever changes per boot
     let with = machine::identity(&mut ct);
     let stored = ct.find("chosen").unwrap().get("oneios-identity").unwrap().u64();
@@ -515,7 +518,7 @@ fn machine_identity_tree() {
         assert!(isp.get("camera-front").is_some() && isp.get("camera-rear").is_none());
         c.unique_model = Some(CAMERA_MODEL.into());
         let t = c.tree().unwrap();
-        assert_eq!(str_of(t.find("product").unwrap(), "unique-model"), Some("OneiOSAP"));
+        assert_eq!(str_of(t.find("product").unwrap(), "unique-model"), Some("ONEIOSV54AP"));
     }
     donor.remove("product");
     m.identity = Some(donor);
@@ -623,6 +626,7 @@ fn place() {
         boot_flags: 0,
         mem_size_actual: 0,
         legacy_boot_args: false,
+        long_boot_args: false,
         ramdisk: Some(&disk),
         trustcache: Some(&tc),
         gpu_addon: None,
@@ -630,12 +634,13 @@ fn place() {
     };
 
     for hosted in [false, true] {
-        for legacy in [false, true] {
+        for (legacy, long) in [(false, false), (true, false), (false, true)] {
             let mut tree = m.tree().unwrap();
             let r = BootRequest {
                 virt_base: if hosted { 0x20_0000_4000 } else { BASE },
                 command_line: "debug=0x8 -v",
                 legacy_boot_args: legacy,
+                long_boot_args: long,
                 video: [0x9_0000_0000, 1, 4 * 1080, 1080, 2340, 32],
                 mem_size_actual: if hosted { 12 << 30 } else { 0 }, // ram-view: memSizeActual only, memSize stays the window
                 ..request
@@ -644,7 +649,7 @@ fn place() {
             assert!(l.slide == r.virt_base.wrapping_sub(BASE) && l.entry_va == r.virt_base + 0x1000);
             assert_eq!(l.entry_pa, r.phys_base + 0x1000);
             assert_eq!(ram[0x1000..0x1008], CODE); // __TEXT copied
-            assert!(l.args_pa == r.phys_base + 0x8000 && l.tree_pa == l.args_pa + 0x1000); // 16 KiB after the kernel's end
+            assert!(l.args_pa == r.phys_base + 0x8000 && l.tree_pa == l.args_pa + if long { 0x2000 } else { 0x1000 }); // 16 KiB after the kernel's end; 0130's 0x1080 bytes take 8 KiB
             let args = &ram[(l.args_pa - r.phys_base) as usize..];
             let f = words(&args[8..40]);
             assert!(args[0] == 2 && args[2] == 2);
@@ -653,7 +658,16 @@ fn place() {
             assert_eq!(word(0x28), 0x9_0000_0000);
             assert_eq!(word(0x60), r.virt_base + (l.tree_pa - r.phys_base));
             assert_eq!(u32::from_le_bytes(args[0x68..0x6c].try_into().unwrap()) as u64, l.tree_size);
-            assert_eq!(word(if legacy { 728 } else { 0x478 }), if hosted { 12 << 30 } else { WINDOW as u64 });
+            assert_eq!(
+                word(if legacy {
+                    728
+                } else if long {
+                    0x1078
+                } else {
+                    0x478
+                }),
+                if hosted { 12 << 30 } else { WINDOW as u64 }
+            );
             assert_eq!(&args[0x6c..0x6c + 13], b"debug=0x8 -v\0");
             // the tree in the window parses and its memory-map names the copies
             let at = (l.tree_pa - r.phys_base) as usize;
@@ -667,7 +681,7 @@ fn place() {
             let pair = words(&map.get("TrustCache").unwrap().value);
             let tc_at = (pair[0] - r.phys_base) as usize;
             assert!(pair[0] == l.trustcache_pa && pair[1] == tc.len() as u64 && ram[tc_at..tc_at + tc.len()] == tc[..]);
-            assert!(l.used % 0x4000 == 0 && l.used <= WINDOW as u64 - 0x20_0000);
+            assert!(l.used.is_multiple_of(0x4000) && l.used <= WINDOW as u64 - 0x20_0000);
         }
     }
 
@@ -698,6 +712,16 @@ fn place() {
     assert!(refused(BootRequest { command_line: "caf\u{e9}", ..request }, &mut tree, &mut ram));
     let long = "a".repeat(1099);
     assert!(refused(BootRequest { command_line: &long, ..request }, &mut tree, &mut ram));
+    // a 0130 kernel takes it (4096 bytes with the NUL), not one more
+    assert!(BootRequest { command_line: &long, long_boot_args: true, ..request }
+        .place(&mut ram, &mut m.tree().unwrap())
+        .is_ok());
+    let longest = "a".repeat(4095);
+    assert!(BootRequest { command_line: &longest, long_boot_args: true, ..request }
+        .place(&mut ram, &mut m.tree().unwrap())
+        .is_ok());
+    let too_long = "a".repeat(4096);
+    assert!(refused(BootRequest { command_line: &too_long, long_boot_args: true, ..request }, &mut tree, &mut ram));
     let mut bad_tc = tc.clone();
     bad_tc[8] = 9;
     assert!(refused(BootRequest { trustcache: Some(&bad_tc), ..request }, &mut tree, &mut ram)); // bad trust cache

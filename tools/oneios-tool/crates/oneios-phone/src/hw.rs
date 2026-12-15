@@ -38,6 +38,10 @@ echo \"cpu$n midr $(cat $d/midr_el1 2>/dev/null) revidr $(cat $d/revidr_el1 2>/d
     ("props.txt", "for p in ro.product.model ro.product.device ro.board.platform ro.bootloader ro.build.fingerprint \
 ro.boot.flash.locked ro.boot.verifiedbootstate; do echo \"$p=$(getprop $p)\"; done"),
     ("modules.txt", "cat /proc/modules"),
+    // Interface names only, without telephony dumps or subscription data.
+    ("services.txt", "timeout 10 service list; timeout 10 lshal -i --neat"),
+    ("satellite-service.txt", "timeout 10 cmd package query-services --brief -a android.telephony.satellite.SatelliteService"),
+    ("telephony-features.txt", "timeout 10 pm list features | grep -iE 'telephony|satellite|android.hardware.location.gps'"),
     // a VM under Qualcomm's hypervisor (YumikoHayamato's native path): its device nodes and AVF's programs by name, the
     // hypervisor's properties, the package manager's virtualization features
     ("hyp.txt", "for f in /dev/gunyah /dev/kvm /dev/udmabuf /apex/com.android.virt/bin/crosvm /apex/com.android.virt/bin/vm \
@@ -88,7 +92,7 @@ pub fn unpack(data: &[u8]) -> Option<String> {
 pub fn split(out: &str) -> Vec<(String, String)> {
     let mut parts: Vec<(String, String)> = Vec::new();
     for line in out.lines() {
-        if let Some(name) = line.strip_prefix("=== ") {
+        if let Some(name) = line.strip_prefix("=== ").filter(|name| TEXTS.iter().any(|(known, _)| known == name)) {
             parts.push((name.trim().to_string(), String::new()));
         } else if let Some((_, text)) = parts.last_mut() {
             text.push_str(line);
@@ -123,7 +127,10 @@ pub fn hw(adb: &Adb, out: &str) -> Result<()> {
         report += &match *name {
             "fdt.dtb" => {
                 if n < 40 || data[..4] != [0xd0, 0x0d, 0xfe, 0xed] {
-                    bail!("{}: {n} bytes, not a flattened device tree (no d00dfeed): the phone's kernel has no {remote}?", path.display());
+                    bail!(
+                        "{}: {n} bytes, not a flattened device tree (no d00dfeed): the phone's kernel has no {remote}?",
+                        path.display()
+                    );
                 }
                 let total = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
                 format!("{name}: {n} bytes, the header says {total}\n")
@@ -157,7 +164,8 @@ mod tests {
             assert!(line.contains("ls -l /dev/block/by-name") || line.contains("ls -lZ $f 2>&1"), "{line}");
         }
         let named = s.lines().find(|l| l.contains("for f in /dev/gunyah")).expect("the named files' loop");
-        let list = named.split("for f in ").nth(1).and_then(|rest| rest.split("; do").next()).expect("for f in ...; do");
+        let list =
+            named.split("for f in ").nth(1).and_then(|rest| rest.split("; do").next()).expect("for f in ...; do");
         let files: Vec<&str> = list.split_whitespace().collect();
         assert!(files.len() >= 5 && files.contains(&"/dev/gunyah"), "{files:?}");
         for f in files {
@@ -180,6 +188,20 @@ mod tests {
         assert_eq!(unpack(&data).as_deref(), Some("CONFIG_GUNYAH=y\nCONFIG_UH=y\n"));
         assert_eq!(unpack(b"cat: /proc/config.gz: No such file"), None);
         assert_eq!(unpack(b""), None);
+    }
+
+    #[test]
+    fn services_use_fixed_output_names_and_exclude_subscriber_dumps() {
+        let script = hw_script();
+        assert!(script.contains("timeout 10 service list"));
+        assert!(script.contains("query-services --brief -a android.telephony.satellite.SatelliteService"));
+        assert!(!script.contains("dumpsys"));
+        let parts = split(
+            "=== services.txt\nradio\n=== ../unknown\n=== telephony-features.txt\nfeature:android.hardware.telephony\n",
+        );
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].0, "services.txt");
+        assert!(parts[0].1.contains("../unknown"));
     }
 
     #[test]

@@ -33,6 +33,15 @@ cargo test --release --manifest-path tools/oneios-tool/Cargo.toml -p oneios-twea
 userland/tests/host.sh                                                     # the guest helpers' C, built for this machine
 ```
 
+For a new iOS 27 camera image on which HEIC/HEVC capture is not usable, pass
+`oneios-tool build image` the separate arguments
+`--tweak-arg --camera-most-compatible`, or pass `--camera-most-compatible` directly to
+`oneios-tool image tweaks apply` with `--camera-plugin DIR`. This seeds Camera's Most Compatible
+(JPEG/H.264) preference only if the guest has no saved format, and prevents CameraUI's first-launch
+migration from undoing the seed. It is available for 24A446 and 24B156 only. It does not change
+encoder capabilities, fix a preview or capture-graph failure, or modify a live Data store.
+The interoperability idea is from [iDroid #231](https://github.com/tiann/iDroid/pull/231).
+
 The Python original (`userland/roottweak`, `userland/tweak`, `userland/image-hook` and its tests
 `test_roottweak.py`, `fakeroot.py`) was deleted on 2026-11-21 (the owner's decision: no Python of ours in the
 repository), after the port gave the same seed and overlay byte for byte; `roottweak` in this document now means
@@ -120,7 +129,7 @@ Written as files before the first boot (mobile's 501:501 0600). `--no-GROUP` lea
 |---|---|---|---|
 | setup | `com.apple.purplebuddy`: SetupDone, SetupFinishedAllSteps, SetupVersion 11, daemonizeNeedsToRun false; `.notbackedup`: the seven mini-buddy flags false; `com.apple.managedconfiguration.notbackedup` | Lock screen instead of Setup Assistant | UniXNU `scripts/seed-data-skip-setup.py`; vphone-cli `setup_assistant_skip.md` (the three keys alone give the home screen on 27.0) |
 | migration | `com.apple.migration`: LastSystemVersion = build, DMUserDataDisposition, DMLastMigrationResults | Initial seed records its build. Carrying an existing store to a new build still runs iOS data migration. | UniXNU; iOSPlus10 `ios26-root-spec.py` |
-| watchdogs | `com.apple.springboard`, `com.apple.frontboard`, `com.apple.PosterBoard`: `BKNoWatchdogs = true`, `FBLaunchWatchdogScale = 4.0`, and `FBLaunchWatchdogExceptions` (`com.apple.purplebuddy` on SpringBoard, plus `com.apple.WallpaperKit.CollectionsPoster`, `com.apple.MercuryPoster`, `com.apple.NanoUniverse.AegirProxyApp.AegirPoster`, and `com.apple.Posters.WeatherPosterApp.WeatherPoster` = 100.0 on all three) | Slow first launches and Lock Screen poster scene creation are not killed: SpringBoard ignored `scene-create` 10 s watchdogs because of `BKNoWatchdogs`, whereas `PosterBoard` had no preference file and killed `CollectionsPoster` 5x with `0x8BADF00D` (v0.1.44/v0.1.46 phone logs, 2026-11-28), and `AegirPoster` (Astronomy) / `WeatherPoster` hit 10 s `0x8BADF00D` `scene-create`/`scene-update` kills in S24 Ultra boot11 (2026-12-06) | UniXNU; vphone `prefs.rs` (scale 4); iOSPlus10 (scale 3, and why not 20); phone v0.1.44/v0.1.46 & boot11 `ioslog.txt` |
+| watchdogs | `com.apple.springboard`, `com.apple.frontboard`, `com.apple.PosterBoard`: `BKNoWatchdogs = true`, `FBLaunchWatchdogScale = 4.0`, and `FBLaunchWatchdogExceptions` (`com.apple.purplebuddy` on SpringBoard, plus `com.apple.WallpaperKit.CollectionsPoster`, `com.apple.MercuryPoster`, `com.apple.NanoUniverse.AegirProxyApp.AegirPoster`, and `com.apple.Posters.WeatherPosterApp.WeatherPoster` = 100.0 on all three); since 2026-12-08 also `BKNoWatchdogs = true` in mobile's `.GlobalPreferences` (24B156's `-[FBProcess _shouldWatchdogWithDeclineReason:]` reads it with `CFPreferencesGetAppBooleanValue(..., kCFPreferencesCurrentApplication)`, whose search ends in the global domain; the PosterBoard file alone left 65-76 scene-create kills a first boot on two S25 Ultras, issue #121; a Data store made from an older seed does not get it) | Slow first launches and Lock Screen poster scene creation are not killed: SpringBoard ignored `scene-create` 10 s watchdogs because of `BKNoWatchdogs`, whereas `PosterBoard` had no preference file and killed `CollectionsPoster` 5x with `0x8BADF00D` (v0.1.44/v0.1.46 phone logs, 2026-11-28), and `AegirPoster` (Astronomy) / `WeatherPoster` hit 10 s `0x8BADF00D` `scene-create`/`scene-update` kills in S24 Ultra boot11 (2026-12-06) | UniXNU; vphone `prefs.rs` (scale 4); iOSPlus10 (scale 3, and why not 20); phone v0.1.44/v0.1.46 & boot11 `ioslog.txt` |
 | awake | `com.apple.springboard`: SBDisableAutoDim, SBDontDimOrLockOnAC, SBDisableIdleSleep, SBMinimumLockscreenIdleTime | The screen stays on while input may not work yet. `--no-awake` once it does | UniXNU `--no-auto-dim`; vphone-cli `lock_screen_idle_timer.md` (27.0: the lock screen goes dark after 6 s) |
 | coreanimation | CAEnableDeepFramebuffer, CAEnableFramebufferCompression, CAEnableIOSurfaceCompression false in `com.apple.backboardd` and `.GlobalPreferences` of mobile and root and in the any-user file; CAEnableMedina false in `com.apple.coreanimation` | The render server otherwise picks a 10-bit compressed framebuffer the host cannot show; with Medina on, SpringBoard aborted on the camera-indicator layer | UniXNU `add-gpu-plugin-data.py`; vphone `prefs.rs`; droidvm `build-droidvm-data-seed.py` |
 | dictation | `com.apple.assistant.support`: `Offline Dictation Status` = `{}` | AssistantServices caches the installed offline dictation languages of this key and posts "availability changed" each time it fills the cache; with no value (assistantd, which writes it, is disabled) the cache stays nil and the keyboard dock asks again on each post: a main-thread loop in every app with a keyboard when there is no network (Spotlight 105% and no keyboard, Settings busy 389 s while typing, 2026-11-22). A store from an older seed gets it from the kernel (hosted 0083). `--no-dictation` leaves it out | read in AssistantServices and UIKitCore of 24A446 (`kernel/patches/oneios-hosted/README.md`, 0083) |
@@ -138,6 +147,17 @@ CA_HEARTBEAT_RATE, MediaToolbox recorder and activation data ark (each works aro
 piece, or edits a file of the OS volume; the first boot's log decides which return); the Mi A3 shared-cache
 lowering and PAC stripping (the S24 Ultra has PAC: board note of 2026-11-10).
 
+### Ultra Dynamic Island on native iKernel
+
+On supported Galaxy Ultra profiles with 24B156, the [SpringBoard tweak](../userland/ultra-island/README.md)
+applies the companion's settings to the two sensor covers and optional primary view. Off hides idle
+content with a transparent mask so SpringBoard can complete opacity transitions. Privacy indicators
+always keep stock presentation. Live Activities expand unless the user disables expansion. Punch Dot
+changes compact geometry and Standard restores the stock layout.
+
+[S24 Ultra boot 40](port-handoff/island-boot39.md#boot-40-on-s24-ultra) confirmed discovery of both
+covers and exposed repeated opacity updates after charging dismissal. The [Punch Dot follow-up](../userland/ultra-island/README.md#idle-container-and-the-frame-rate-assertion-loop) kept the idle primary at stock geometry when a compact sensor cover was attached. It reduced measured post-drag SpringBoard CPU on the S24 Ultra. Off remains host-tested only.
+
 ## 4. Daemons: keep, idle, replace, disable (`userland/config/daemons.toml`)
 
 The file holds every label with its reason; `roottweak daemons` prints it. Summary:
@@ -152,6 +172,39 @@ The file holds every label with its reason; `roottweak daemons` prints it. Summa
 | disable: loops | 3 | aonsensed and prngseedd (respawn loops, 2026-11-22: section 11); axassetsd: it lists the speech synthesis audio units (SiriAUSP, MacinTalkAUSP, MauiAUSP, KonaSynthesizer), which were started four at a time and killed by SIGKILL 3-4 s later, still in dyld, every 8-10 s; their corpses filled the kernel's limit. Cost: Accessibility's downloadable assets. A Data store from an older seed gets it from the kernel (hosted 0053) | this phone, 2026-11-12 (`kernel/patches/oneios-hosted/README.md`, 0053) |
 | disable: telemetry (on by default since 2026-11-23) | 18 | osanalyticshelper (out of keep) and its second job osanalyticshelper.agent (its "agent-init", started by a Trial notification after the network comes up: with only the first disabled it still ran at 15-49% of a CPU, 2026-11-23 20:23; hosted 0094) and the analytics, telemetry and diagnostics uploaders of vphone's base list (analyticsagent, audio, ecosystem, geo, input and wifi analytics, wirelessinsightsd, cloud, hang, USB and SQLite telemetry, diagnosticextensionsd, diagnosticspushd, symptomsd-diag, rtcreportingd, perfpowermetricd). In the session of 2026-11-23 18:24 osanalyticshelper used 55-103 % of a CPU for minutes after the Wi-Fi join (70895 page faults in 10.4 s of its 13.7 s), every guest CPU busy. ReportCrash stays: a crash still gets its `.ips` (OSALog with a writing block does not use the helper); nothing is submitted. A Data store from an older seed gets it from the kernel (hosted 0093, 0053's list; 0092's enable list no longer has them). Both osanalyticshelper jobs, diagnosticextensionsd and symptomsd-diag are `DisableAllowed = false` (row DisableAllowed above): on the sealed root launchd ran them although disabled until hosted 0098 (osanalyticshelper at 31-85 % in the session of 2026-11-24 01:17, with 0093 and 0094 in) | this phone, 2026-11-23 (`kernel/patches/oneios-hosted/README.md`, 0093) |
 | off by default | store 2, fewest 8, bringup-26 9 | Each costs a feature or is unverified on 27; `--group NAME` | vphone; iOSPlus10 iOS 26 |
+
+On [first V54 preparation](building.md#first-ikernel-switch-on-iphone182-24b156)
+the runtime installs its Reims bundle, builds the native registry and identity,
+and applies native launchd policy before publishing the root. OneOS also updates
+existing default roots with a matching V54 DeviceTree on the next iKernel switch.
+It stages the DNS and GPS executables, the audio driver and plist, and the ISP provider
+with the DNS-SD job changes. The AirPlay clock default and Camera format only fill
+missing choices. A HAL inventory failure retains the current camera profile.
+The updater saves replaced files until the group is installed and rolls them back
+on a write error. It writes the digest of the runtime checksum list last. A matching
+digest skips the next update. An interrupted `.ikernel-guest-update` is preserved
+for inspection. The manual guest kit is still used for optional Island controls.
+
+Native iPhone roots keep `duetexpertd` and `mobileassetd` on demand for PosterBoard. The v14 launchd policy
+preserves `com.apple.proactive.FaceSuggestions.xpc` and lets the MobileAsset service prepare DuetExpertCenter's
+data vault. Both start on demand, following the [iDroid wallpaper fix](https://github.com/tiann/iDroid/commit/1fb39fb78295bc339d283f1c2b3d5c9e28b08e0d).
+Older roots can migrate with
+`oneios-tool phone ikernel sync-v54` using the stock cache backup. The watch policy is unchanged.
+Host tests cover fresh and migrated caches. Boot23 recorded PosterBoard exits during display restarts,
+but its host log did not capture the gallery lookup. Verify on the phone by opening Add New Wallpaper
+and checking for a FaceSuggestions peer connection followed by `Pushing … descriptors to gallery controller`.
+
+The v15 native iPhone launchd policy keeps `wifip2pd` on demand for AirDrop. It preserves the stock Mach service
+definitions and removes the old disabled override. Firmware preparation and `oneios-tool phone ikernel sync-v54`
+restore the job from the stock launchd cache on existing V54/V68 roots. Upgrading the v14 cache preserves local
+job edits. The Wi-Fi driver advertises AWDL when the Wonder backend is available. The watch policy continues
+to disable the job.
+
+On existing native V54 roots, `oneios-tool phone ikernel sync-v54 --oneios-app DIR` installs the
+guest companion. SpringBoard layout updates append one page if the app is absent from a saved
+layout. A second sync leaves an existing icon in place, including in the Dock or a folder. The
+command preserves the plist format and file permissions and skips a layout that changed after
+it was read. SpringBoard handles first-boot placement if no layout exists.
 
 27 labels are disabled by default since the evening of 2026-11-23 (the replace 5, aned, the loops 3, the telemetry 18; 9 that morning, 143 before: the owner asked for every job but the crash loops, then for analytics and crash-report submission off. A Data store from an older seed gets the other 118 enabled by the kernel, hosted 0092 through 0044's list, and the loops and telemetry disabled, hosted 0053 and 0093. Before that: axassetsd added on 2026-11-12, aonsensed and prngseedd on 2026-11-22, group `loops`; navd moved to keep on 2026-11-22: without it GeneralMapsWidget reconnected ~28000 times in one session, 54-103% CPU with geod and launchd beside it, and a store from an older seed gets it enabled by the kernel, hosted 0083 through 0044). analyticsd moved from base to keep on 2026-11-12: without it CoreAnalytics'
 clients retry each synchronous send with a new connection (backboardd at 217% after a brightness change, on the
@@ -400,7 +453,39 @@ value. Two more things of ours are in the same log and are **not** fixed by this
   `Sandbox: no system container path found for ID "com.apple.akd"` after akd starts [U].
 - **FairPlay's device root was the constant fallback** (`oneios-fairplay: FairPlayIOKit started in software (device
   root constant fallback (the Data store's node was not in the registry))`): fixed in hosted 0118's archive
-  (kernel/patches/oneios-hosted/fairplay/README.md, "The per-device identity"). adid does not use this service.
+  (kernel/patches/oneios-hosted/fairplay/README.md, "The per-device identity"). adid **does** use this service:
+  it opens FairPlayIOKit and calls selector **100** (`in=144 out=144`), and in a boot where the bridge answered
+  `0xe00002c7` the Anisette provisioning ended `-43004`. Since 2026-12-10 the bridge answers selector 100 with
+  the software device-identity certificate in the frame's payload (the same multiplexed RPC shape selector 21
+  stages), so provisioning can complete; the honest boundary (no content key, no SEP) is unchanged. What a
+  staged boot must show: `oneios-fairplay: selector 100 (provisioning (adid))` from `adid`, a `0x0` result, then
+  `ADIProvisioningEnd` without `failed`. Not yet phone-booted.
+- **What the 2026-12-10 S25 Ultra boot (v0.1.72, 24B156, with the Apple ID shim's ABI fix) showed.** The shim's
+  hooks now install on 24B156 (no `Unexpected ABI` line), and `akd` reached `ADIProvisioningStart succeeded!`
+  with Apple's `Start provisioning response code: 200`. `adid` logged the same lines as the 2026-12-06 boots:
+  `Error A14: 2` (right after its own `container_system_path_for_identifier`), `Error A9: 0`,
+  `Error A4`/`A5`/`A25: 4294922244` (`-45052`), then `A26`, `A27 - 1`, `A28`, `A30`, `A30 - 0`, `A33` between the
+  start and the end. `akd` still ended `ADIProvisioningEnd failed. Error: -43004` with `AKAnisetteError Code=-8004`
+  and `AKUnderlyingADIErrors Code=-43004`. `fairplayd.H2` still got `selector 21 -> 0xe00002c7` and exited after
+  about 257 ms, which is shorter than any exit recorded with the bridge present (2.7 to 5.5 s); the fast-fail stub
+  of `tools/sapd/fairplay_serve.c` then serves `com.apple.fairplayd*` with `KERN_FAILURE`. The kernel line
+  `Failed to handle the new encryption key. Error 0xe00002d8` is Apple's stock XNU (`bsd/kern/sys_generic.c`, the
+  `kern.coredump_encryption_key` sysctl answering `kIOReturnNotReady` because no polled corefile is open): it is in
+  every earlier boot log of this tree, nothing of OneiOS is on that path, and it has nothing to do with FairPlay or
+  ADI. Three things follow for the next boot: **no log in this repository contains a selector-100 line**, so the
+  pulled ioslog must be searched for `oneios-fairplay: selector 100 (provisioning (adid)) from adid (in=144
+  out=144): 0x0` before the v0.1.72 answer can be called exercised; the repo's own next steps if `-43004` stays are
+  the system-container mapping (hosted 0129, opt-in `oneios-container-fix=1`, default `0`, host-tested only) and
+  `oneios-sysfail=containermanagerd_system,akd,adid`; and `AKAnisetteError Code=-8007` is not explained anywhere in
+  this repository (it appears only in boot logs, after an `-8004`/`-43004` pair). `A5`, `A9`, `A25`, `A28`, `A30` and
+  `A33` are likewise undocumented; only `A4`, `A6`, `A7`, `A14` and `A26`/`A27` are.
+  The pulled logs of that boot (`xnuhost-24B156-v0.1.72.log`, `oneios-v0.1.72-24B156-errors-bundle.txt`, S25 Ultra
+  SM-S938B, `boot-args-add: oneios-audio-curve=0 oneios-container-fix=1`, `identity-udid-version=2`) add three
+  facts. **adid never opened the FairPlay user client**: the bridge logged `user client opened ... from
+  fairplayd.H2`, from `fairplaydeviceidentityd` and from `lskdd` only, and no selector-100 line exists, so the
+  v0.1.72 answer was not exercised in that boot at all. **The system-container mapping was already on**
+  (`oneios-container-fix=1`), so `-43004` is not explained by it. **The shim's hooks installed**: no
+  `Unexpected ABI` line in the xnuhost log, and `akd` got as far as Apple's 200.
 
 **The profile.** Like a Hackintosh's SMBIOS: keys of the session config (`STAGE/config/xnuhost.conf`, docs/booter.md),
 each unset by default (then the tree is byte for byte the one of before, and so is MobileGestalt's cache identity),
@@ -414,7 +499,7 @@ checked by one rule for xnuhost and oneios-tool (`runtime/switches/src/identity.
 | `identity-model=` | 6-15 of A-Z 0-9 `/`, starts `M`, ends `/A`, one slash (e.g. `MXYZ3HN/A`) | root `model-number`, NUL-padded to 32 bytes | MobileGestalt `ModelNumber` and the region of `RegionInfo` (the two letters before `/A`); Settings > General > About "Model Number" |
 | `identity-ecid=` | hex, not 0 | `/chosen unique-chip-id` instead of the one kept with the Data store (`DATA/unique-chip-id`, which stays) | MobileGestalt `UniqueChipID` (adid), the UDID; the guest's MAC addresses follow it |
 | `identity-udid-version=` | `2` (or `off`) | `/product udid-version` | MobileGestalt `UniqueDeviceID` = `00008150-<ECID in 16 hex>` (adid; the `missing value for property udid-version` line goes away) |
-| `identity-production-fuses=` | `0\|1` (default `1` per owner 2026-12-07, opt-out `=0`; host-tested only, not yet phone-booted) | `/chosen` sets all five fuse keys (`certificate-production-status`, `effective-production-status-ap`, `certificate-security-mode`, `effective-security-mode-ap`, `effective-security-mode-sep`) to `1`, and root gets 32-byte NUL-padded `region-info` (`LL/A`) and `regulatory-model-number` (public model code, e.g. `A3257` for `iPhone18,2`, no personal serial/IMEI) | Global production-fused identity for Apple ID / App Store daemons; paired with `oneios-appleid-compat=1` (default on, docs/sapd.md) so `liboneios-activation.dylib` scopes dev-fuse answers to `mobileactivationd` alone |
+| `identity-production-fuses=` | `auto\|0\|1` (default `auto`; legacy `yes\|true\|on\|no\|false\|off` also accepted) | `/chosen` sets all five fuse keys (`certificate-production-status`, `effective-production-status-ap`, `certificate-security-mode`, `effective-security-mode-ap`, `effective-security-mode-sep`) to `1`, and root gets 32-byte NUL-padded `region-info` (`LL/A`) and `regulatory-model-number` (public model code, e.g. `A3257` for `iPhone18,2`, no personal serial/IMEI) | Guarded production-fused identity for Apple ID / App Store daemons (`docs/sapd.md`): `auto` enables production fuses **only** when all four safety gates pass — `sheng-gpu-addon=0` is not set, `oneios-appleid-compat=0` is not set, the kernel supports hosted 0124 (`oneios-appleid-compat`), and the loaded boot addon carries a non-empty `addons/liboneios-activation.dylib` — otherwise it stays dev-fused (`0`) so `mobileactivationd` hactivates natively and never traps `Setup.app` in `"Unable to Activate"` (issue #109). `0` forces dev fuses; `1` forces production fuses (with a `WARNING` log when any gate is unmet). Proof (`xnuhost.log`): `identity: production-fuses=<auto\|0\|1> -> <0\|1> (<reason>)` |
 
 Each value is `off` or unset for "as before". The whole tree changes MobileGestalt's cache identity (`/chosen
 oneios-identity`, hosted 0084 drops the cache once); `/baseband` is hashed only when present. A serial, MLB or model
@@ -592,8 +677,10 @@ What xnuhost gives a 20F66 image set now (the runtime alone, no image remake; `r
 `/product product-id` = the iPhone X's (`fd079b298144a7deb4d7c87fef3eb474d8f0e7eb`, from `DeviceTree.d22ap` of the
 same restore file, `oneios-tool remotezip get` + `image im4p` + `xnuloader-inspect adt`; entry 36 of the table),
 `/product product-description` = `product-name` = "OneiOS guest" (ours), and the root's `serial-number` for the
-made-up serial `ONEIOS16A56` (never an Apple serial; since 2026-12-05 the plain text NUL-padded to 32 bytes, as ARM
-XNU's `IOPlatformExpertDevice::configureDefaults` reads it: the Mac layout written before showed `A56`, section 4c). The root's `model` (iPhone18,2) and `target-type` (V54) stay as they are, so the jetsam
+made-up serial `ONEIOS16A56` (never an Apple serial; the default, and what the A56 shows; the Galaxy A55's host row
+sets `ios16-serial=ONEIOS16A55`, so its About shows that; 8 to 20 characters of A-Z and 0-9, the plain text NUL-padded to
+32 bytes as ARM XNU's `IOPlatformExpertDevice::configureDefaults` reads it: the Mac layout written before showed
+`A56`, section 4c). The root's `model` (iPhone18,2) and `target-type` (V54) stay as they are, so the jetsam
 properties and every per-board table follow what they followed before; whether 16.5 wants D22's there too is open.
 The tree changes, so `/chosen oneios-identity` changes and MobileGestalt's cache is made again once (hosted 0084).
 iOS 27 (any other build) without an identity tree: since 2026-12-06 the iPhone18,2's `product-id`
@@ -976,7 +1063,7 @@ of `os.img`). The cache's keys are obfuscated: a key is the first 22 characters 
 | `prngseedd` (`seputil --daemonize-reseed`) respawn loop | `live5.log`: 16 starts, about every 10 s; `Successfully spawned seputil because xpc event` (activity `com.apple.prngseedd.reseed`, interval 1800 s). No SEP here | the same per start | **Done**: as above |
 | HWModelStr `oneios,xnuhost` | cache `/YYygAofPDbhrwToVsXdeA` = `oneios,xnuhost` (also `GGIIDN/ANr8X2WrgS6nBYQ`); audiomxd `Device tuning directory not found: /Library/Audio/Tunings/oneios,xnuhost`, `Cannot find preset file oneios,xnuhost/Sidetone/...`; atc `deviceModel=oneios,xnuhost` | per-board tables are not found (audio tunings, VAD strips) | Not changed: the board name stays out of `compatible` on purpose (`docs/hardware.md`, "Why not the board name"); hosted 0078 links only the haptics folder (since 0086 also the Actuator's VAD strip, `oneios,xnuhost/VAD/d42_actuator_general` -> `AID8022/VAD/actuator_general`: docs/hardware.md section 5). This boot's audiomxd still had no `/Library/Audio/Tunings/oneios,xnuhost`: check that its kernel had 0078 |
 | marketing name `OneiOS guest` | cache `marketing-name` (`Z/dqyWS6OZTRy10UcmUAhw`) and `PhysicalHardwareNameString` (`bbtR9jQx50Fv5Af/affNtA`) = `OneiOS guest`; the iPhone tree's `product-name` is `iPhone 17 Pro Max` | Settings' About; apps that read the name | Proposed (the no-identity `/product`, the parent's) |
-| `/product` keys of the iPhone the guest lacks | not in xnuhost's tree without an identity: `oled-display` 1, `display-corner-radius` 8 bytes (u32 62, u32 1: the Pro Max's 62-point corners [I]), `island-notch-location` 144, `device-perf-memory-class` 12 (since 2026-11-29 the opt-in `ONEIOS_MEMORY_CLASS=auto` or a class number writes CoreUI's class of the VM's RAM instead: [booter.md](booter.md) 2.1), `compatible-device-fallback` `iPhone17,2`, `supports-burnin-mitigation` 1, `thin-bezel` 1, `ui-background-quality` 100, `ui-weather-quality` 100, `display-workgroup-interval` 1, `hid-workgroup-interval` 1, `unique-model` `V54AP` (given since 2026-11-22 with the cameras, as "OneiOSAP" since 2026-11-23: with "V54AP" AVGestalt's webcam answer stopped all audio, docs/hardware.md section 7), `sub-product-type` and `fdr-product-type` `iPhone18,2` | per key: corner mask, Dynamic Island, cache sizes by memory class [I] | Proposed (the parent's; values in the report of 2026-11-22). The S24 Ultra's own corner radius is [U]: the display helper can read it from Android (`Display.getRoundedCorner`) |
+| `/product` keys of the iPhone the guest lacks | not in xnuhost's tree without an identity: `oled-display` 1, `display-corner-radius` 8 bytes (u32 62, u32 1: the Pro Max's 62-point corners [I]), `island-notch-location` 144, `device-perf-memory-class` 12 (since 2026-11-29 the opt-in `ONEIOS_MEMORY_CLASS=auto` or a class number writes CoreUI's class of the VM's RAM instead: [booter.md](booter.md) 2.1), `compatible-device-fallback` `iPhone17,2`, `supports-burnin-mitigation` 1, `thin-bezel` 1, `ui-background-quality` 100, `ui-weather-quality` 100, `display-workgroup-interval` 1, `hid-workgroup-interval` 1, `unique-model` `V54AP` (given since 2026-11-22 with the cameras, as "OneiOSAP" from 2026-11-23 and "ONEIOSV54AP" since 2026-12-10: with "V54AP" AVGestalt's webcam answer stopped all audio, and "OneiOSAP" has no digit for CommCenter's hardware-model parser on 24B156, docs/hardware.md section 7), `sub-product-type` and `fdr-product-type` `iPhone18,2` | per key: corner mask, Dynamic Island, cache sizes by memory class [I] | Proposed (the parent's; values in the report of 2026-11-22). The S24 Ultra's own corner radius is [U]: the display helper can read it from Android (`Display.getRoundedCorner`) |
 | DeviceColor, DeviceEnclosureColor `unknown` | cache `mumHZHMLEfAuTkkd28fHlQ`, `JhEU414EIaDvAz8ki5DSqw` = `unknown` (iBoot fills them from syscfg; there is none) | colour-keyed defaults [I] | Proposed, low |
 | analyticsd retries triald | 23 failed lookups of `com.apple.triald.namespace-management` by analyticsd; 45 `[TrialStateRelay] No sandbox extensions present, attempting to retry`; 138 `Namespace resolver file not present`; triald is in group `base` | analyticsd 10-147 % in the `oneios-cpu` lines; the retry's share [U] | Proposed: an A/B boot with `oneios-enable-jobs=com.apple.analyticsd,com.apple.triald` |
 | MobileMail without maild | 1213 errors `EMRemoteConnection ... will re-attempt on daemon re-launch`, 1211 of them in one minute (15:08); Spotlight 5 failed lookups of `com.apple.mobilemail.services.xpc`; maild is in `base` | each send fails at once (no timeout) | none now |
@@ -1063,3 +1150,140 @@ and keep every name within the 16 characters `native_sandbox_grant` compares. Ho
 Phone-proof so far: 0120 and the codec edit are built but **not yet phone-booted**; the next boot must show no
 `failed MACF` line for `RootDomainUserClient` or the video toolbox, and the codec's
 `IOUC … failed MACF` absence with `videocodecd` decoding.
+
+### Native iPhone storefront jobs
+
+Firmware preparation v16 restores stock account and store Mach services on demand.
+For an existing 24B156 iPhone root run `oneios-tool phone ikernel sync-v54` with iOS stopped.
+The migration reads the firmware's original launchd cache, retains local job edits and
+leaves Watch, cloud sync and SEP-dependent DRM policy unchanged. The fresh and migrated
+job tests passed. An enabled local [SAPD kit](sapd.md#native-ikernel) adds a session-only
+`org.oneios.sapd` job on native iPhone takeover. The installed launchd cache stays unchanged.
+
+### Chrono startup on V54
+
+On S24 Ultra Boot 27, chronod aborted during early display enumeration
+before the first Vulkan frame and then restarted. The installed 24B156
+job already had RunAtLoad set to false. Boot 28 used the same launchd
+cache hash and did not reproduce that abort in the first minute.
+Removing RunAtLoad does not address this race. Keep the stock widget
+services, event triggers and restart policy intact.
+The first native launch now waits for the first BackBoard swap for up to 18 seconds
+on a GPU-backed 24B156 iPhone. See [Chrono startup](native-runtime.md#chrono-startup-on-native-24b156-iphones).
+
+### Native extension exits
+
+On S24 Ultra Boot 31 (24B156, 2026-12-14), `PassbookWidgetsExtension-iPhone` exited with
+`host signal 9` at 317174.398 and 317187.529 (guest PIDs 133 and 158). There was no
+matching `ikernel: jetsam:` line or further Passbook exit through 317761.117. This was
+a pair of startup exits. The old log cannot identify the sender or establish whether
+the extension timed out. Boot 26 separately recorded a pressure kill of PID 184 at
+memory level 7.
+
+Native iKernel now retains the first successful SIGKILL request through reaping.
+After waitid confirms the signal, the parent can read the fixed namespace, code and
+flags through `PROC_PIDEXITREASONBASICINFO` and `PROC_PIDEXITREASONINFO`. Variable
+kcdata is unavailable. Direct requests use one bounded pidfd wait where supported.
+Widget policy and memory thresholds are unchanged.
+
+S24 Ultra Boot 32 recorded `SIGKILL requested by guest pid 26 (runningboardd)
+namespace 20 code 0x3e9` at 318038.334 and 318051.501 for the two Passbook
+widget instances (PIDs 127 and 158). This identifies the watchdog but does
+not identify the call that timed out. Pressure kills retain the `ikernel: jetsam:`
+line and unaccounted exits retain `ended without notice: host signal 9`.
+
+### Native discovery and system services
+
+The iPhone v19 policy restores the stock on-demand `rapportd`, `deviceaccessd`,
+`coreduetd`, `biomed`, `searchd` and [`intelligentroutingd`](port-handoff/media-routing.md)
+jobs. The latter publishes the media route service queried by `mediaremoted`.
+On 24B156, `searchd` owns
+`com.apple.spotlight.IndexAgent`. Existing explicit disables of installed jobs
+are preserved. Watch policy is unchanged. The [V54 update](building.md#6-on-the-phone)
+restores jobs from the original cache and pairs the selected DNS helper with
+the correct [DNS-SD owner](port-handoff/airplay-resolver.md). Boot 40 verified
+the [pairing manager listener](port-handoff/airplay-services.md) and Bonjour discovery.
+
+### Native Passbook widget services
+
+The 24B156 widget uses `PKPassLibrary`, `PKAccountService` and FinanceKitUI's
+`WalletCardsBalanceWidget`. Native preparation through v16 removed both jobs
+that publish its seven declared PassKit and FinanceKit Mach services. Policy
+v17 keeps `passd` and `financed` on demand on iPhone. It leaves Watch, NFC,
+Secure Element, entitlements and watchdog policy unchanged. This does not
+establish payment support.
+
+For existing V54 roots, [sync with iOS stopped](building.md#6-on-the-phone).
+Host checks passed with `cd tools/oneios-tool && cargo test -p oneios-fwprep -p oneios-phone`.
+Offline migration of the saved Boot 26 cache with the stock 24B156 backup restored
+only these two jobs, matching fresh preparation. A second run left the cache
+byte-identical. S24 Ultra Boot 33 installed that cache. The Passbook widget, passd and
+financed retained their process IDs across an 84.7 second AOD cycle. Neither Boot 32
+watchdog kill recurred in the first four minutes. The log showed no NFC retry loop.
+This does not establish payment or account functionality.
+
+## Ambient clock recovery
+
+Boot 29 on the S24 Ultra (24B156) recorded 38 PosterBoard assertions in ambient role setup.
+All five ClockPoster configurations lacked `com.apple.posterkit.provider.descriptor.identifier`.
+SQLite passed integrity and foreign key checks. None of the five clocks was selected. The
+initial cause of the missing files is unknown.
+
+With iOS stopped, `oneios-tool phone ikernel repair-ambient-clock` checks the last session log
+for repeated `descriptors must have descriptorIdentifiers` failures matching a stored ambient UUID.
+It refuses non-ambient configurations, existing descriptor sidecars and populated descriptor
+directories. It moves only `com.apple.ClockPoster.ClockPosterExtension` into the printed private
+backup directory. It does not inspect selection state or edit the poster database. Check selection
+before using this on another root. To roll back with iOS stopped, move any regenerated extension
+aside, then move the saved extension back under the native root's
+`private/var/mobile/Library/Application Support/PRBPosterExtensionDataStore/61/Extensions/`.
+
+On Boot 30 the system rebuilt five descriptors and all five identifier files. The repeated
+assertion stopped through a power-key test. A separate chronod abort preceded first scanout.
+
+### V54 rear camera on Boot 48
+
+The 24B156 still coordinator accepts the primary stream and an optional
+telephoto stream in the rear graph. Boot 47 passed a third preview source
+to a missing still input. The [camera provider](../userland/ikernel-camera/still_ports.inc)
+limits the still sink's source dictionary to the recognized inputs, leaving
+the preview graph and unknown configurations unchanged.
+
+On SM-S928B, Boot 48 enumerated the four rear lenses and front camera.
+The earlier `Input can't be nil` abort did not recur in the captured attempt.
+The preview connection from `BWDockKitNode` to `BWPreviewStitcherNode`
+then lacked a format for `SynchronizedSlaveFrame`. Graph construction
+returned `-16401` before a rear stream opened. No rear photo was saved.
+
+### Native cellular call services
+
+On iPhone18,2 24B156, WirelessRadioManagerd retried roughly every 15 seconds
+when AppleBaseband was absent. The S24 Ultra reports [#316](https://github.com/akshaynexus/OneiOS/issues/316)
+and [#317](https://github.com/akshaynexus/OneiOS/issues/317) recorded 10 and 13
+`Unable to communicate with AppleBaseband driver` exceptions. Before launchd starts,
+iKernel now adds a `com.apple.WirelessRadioManager` disable to the prepared XML
+`disabled.plist` only when there is no baseband socket and no existing override.
+It records ownership in `/private/var/oneios/wireless-radio-manager-no-baseband`
+and removes its own disable when the bridge returns or the guest profile changes.
+Existing explicit overrides and binary plists are left alone. On a prepared root
+this needs only the updated `bin/ikernel`. Host tests passed with
+`cd runtime/ikernel && cargo test --locked baseband::`. The S24 Ultra boot with the bridge enabled logged
+`baseband: guest QMUX iface 5 tx 256 rx 309`. The no-bridge path is host-tested only. Verify the
+repeated exception stops with cellular off, then check normal radio manager
+startup with the bridge enabled.
+
+The Boot 33 launchd cache retained CommCenter but omitted the stock 24B156
+`com.apple.telephonyutilities.callservicesd` job. This removed `com.apple.callkit.service`
+and the phone call controller listeners. With `native-cellular=1`, run
+`oneios-tool phone ikernel sync-v54` while iOS is stopped to restore the missing
+job from the original cache without its launch events, keep-alive or automatic start.
+The disabled policy applies again after syncing with cellular off. The migration
+test covers both settings, a repeat sync and listener preservation. The updated
+cache was staged for Boot 34. Listener availability alone proves neither modem
+startup nor a working call.
+
+On Boot 36 the restored daemon aborted while discovering displays. Both the
+stock and prepared 24B156 launchd caches retain BackBoard's
+`com.apple.CARenderServer` listener. The [first-launch wait](native-runtime.md#call-services-and-backboard-startup)
+is in ikernel. It leaves CallKit listeners and cellular policy intact and
+requires no further launchd migration on an already synced root.

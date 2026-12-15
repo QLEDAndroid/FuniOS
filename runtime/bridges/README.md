@@ -36,7 +36,7 @@ stages them), `oneios-audio` (dynamic: the NDK's libaaudio), `fake-hal` (the sta
 | `haptics/` | evdev force feedback (`sec_vibrator_inputff`) or, with `hw-backend-haptics=treble`, the vibrator HAL (`vibrator.rs`, `Haptic::open_as`), a worker thread, the iOS-to-effect mapping, the counters (`haptics: effect N played`, `haptics: counters:`) and the stand-in actuator of xnuhost's `haptics=sim` (`Haptic::open_sim`: a boot with no vibrator). Native impacts (off by default): with `ONEIOS_HAPTIC_NATIVE_IMPACTS=1` and TICK/CLICK/HEAVY_CLICK presets advertised, an explicit `OB_HAPTIC_IMPACT` plays the matching `IVibrator.perform()` preset (`docs/hardware.md` 5); the guest opts in with `oneios_native_impacts=1`; xnuhost's `haptics-native-impacts=1` turns on both halves for a session (`haptics::set_native_impacts`, docs/booter.md section 1) |
 | `switches.rs` | the switches xnuhost sets once from its config (docs/switches.md): `wifi-ring-wait`, `wifi-send-wait`, `wifi-buffers`, `wifi-joined-scan`; one relaxed load where each acts |
 | `net/` | the tap route, used by `wifi=tap` and `wifi=cell`: `net.rs` (the tap back end, the built-in DHCP answer, the `NetBackend` trait the virtio-net device and the Wi-Fi bridge share), `oneios-net.sh` (routing and NAT, root; a shell script; selector-safe rule deletion tested by `test-oneios-net.sh`) |
-| `wifi/` | the phone's Wi-Fi for iOS (`docs/hardware.md` section 3): wlan0 is the guest's en0. `frames.rs` (which frames cross, coalesced frames cut), `station.rs` (the guest driver's station messages; `proto.rs` mirrors `drivers/net/oneios_wifi_proto.h`), `sim.rs` (a made-up radio, xnuhost's `wifi=sim`), `cell.rs` (made-up open network over the tap uplink, `wifi=cell`), `wlan.rs` (AF_PACKET, nl80211 scans and signal, wlan0's settings kept and given back; three threads), `chip.rs` (the Wi-Fi chip's HAL: starting it when One UI's Wi-Fi was off at the switch, and stopping it again at the return), `uplink.rs` (the guest's frames that find the send buffer full wait for `POLLOUT`), `traffic.rs` (the `wifi: 60 s:` line), `supplicant.rs` (joins through the vendor's wpa_supplicant over `hal::aidl`, reading `getInterfaceVersion`), `p2p.rs` and `wonder.rs` (`wifictl p2p`, `wifictl wonder`), `nl.rs` (the netlink attribute loops) |
+| `wifi/` | the phone's Wi-Fi for iOS (`docs/hardware.md` section 3): wlan0 is the guest's en0. `frames.rs` (which frames cross, coalesced frames cut), `station.rs` (the guest driver's station messages; `proto.rs` mirrors `drivers/net/oneios_wifi_proto.h`), `sim.rs` (a made-up radio, xnuhost's `wifi=sim`), `cell.rs` (made-up open network over the tap uplink, `wifi=cell`), `wlan.rs` (AF_PACKET, nl80211 scans and signal, wlan0's settings kept and given back; three threads; up to 8 RX batches of 64 packets per poll turn with `RxBatch` interrupt coalescing and stop/TX checks between batches), `chip.rs` (the Wi-Fi chip's HAL: starting it when One UI's Wi-Fi was off at the switch, and stopping it again at the return), `uplink.rs` (the guest's frames that find the send buffer full wait for `POLLOUT`), `traffic.rs` (the `wifi: 60 s:` line), `supplicant.rs` (joins through the vendor's wpa_supplicant over `hal::aidl`, reading `getInterfaceVersion`), `p2p.rs` and `wonder.rs` (`wifictl p2p`, `wifictl wonder`), `nl.rs` (the netlink attribute loops) |
 | `bt/` | the Bluetooth HAL (HIDL 1.0/1.1) over `/dev/hwbinder` without Android libraries (`hci_hidl.rs`, `hidl_parcel.rs`), or, only when hwservicemanager has no HIDL HAL (the Galaxy A56), the stable AIDL `android.hardware.bluetooth.IBluetoothHci/default` over `/dev/binder` (`aidl_parcel.rs`, ported from the A56 fork's `26a2276`; `hci_hidl::probe` returns 20 then) (both: two threads: one answers the HAL's callbacks, one makes the calls from a queue, so a vCPU never waits on the HAL); packet checks (`hci.rs`); `hci_hidl::probe` for xnuhost's start; `hci_sim.rs`: the stand-in controller of `bluetooth=sim` (a boot with no phone): Command Complete with a 5.4 controller's return parameters for every command (Command Status for the ones answered that way), Unknown HCI Command for vendor commands, one made-up device ("OneiOS sim") heard by an LE scan, data dropped; its tests check its answers; `le_scan.rs` |
 | `audio/` | the back end xnuhost uses (`backend.rs`: the `AudioBackend` trait, `AudioHelper::spawn`, `NullAudio`), the helper's protocol (`proto.rs`) and the AAudio helper process (`aaudio_helper.rs` behind AAudio traits, the bin `oneios_audio.rs` -> `oneios-audio`); `test_audio_helper.rs` against a fake AAudio |
 | `brightness/` | the panel's backlight (sysfs, the curve, fades, restore), the light sensor `als_rear`, `brightctl` (the phone test); its own `README.md` |
@@ -50,7 +50,38 @@ stages them), `oneios-audio` (dynamic: the NDK's libaaudio), `fake-hal` (the sta
 | `tools/sensorctl.rs` | the sensor hub on the phone without xnuhost (root): `qrtr [--sensors]` (read only: QRTR's services, service 400, each sensor's SUIDs), `stream` (`sensors/README.md`) |
 | `tests/` | the binder tests (`harness = false`), each on a binderfs mounted in a user namespace (`hal/binderfs.rs`; the PC kernel's `CONFIG_ANDROID_BINDERFS`; no root; skipped with a printed reason without it): `test_hidl_binder.rs` (the Bluetooth HAL client against a fake hwservicemanager and IBluetoothHci, and in the A56's layout against a fake servicemanager and AIDL IBluetoothHci on a second device of the same binderfs, `ONEIOS_BINDER`), `hal_binder.rs` (battery, thermal and haptics' treble backends against `fake-hal`), `test_aidl_binder.rs` (the supplicant client against a fake service manager and supplicant). A kernel whose `CONFIG_ANDROID_BINDER_DEVICES` is empty (Ubuntu's; the Mac's container kernel) mounts a binderfs with only `binder-control`: the tests ask it for the device by name (`BINDER_CTL_ADD`). The fake HAL retries `BINDER_SET_CONTEXT_MGR` while the last scenario's killed HAL still holds it (`EBUSY`, up to 2 s). On a Mac: `runtime/host-tests.sh`, in Apple's `container` with a kernel built with binderfs ([building.md](../../docs/building.md) section 4). The other tests sit beside their modules (`#[cfg(test)]`): the Wi-Fi bridge's frames, the nl80211 channel list reader, the DHCP reader (the REQUEST forms of RFC 2131 4.3.2, iOS's and another station's, and their log lines), station, parcels, join plan and callbacks, the Wonder session (`wifi/test_wonder.rs`) |
 
+Native iKernel uses [guest scan timestamps and elapsed scan ages](../../docs/port-handoff/wifi-autojoin.md)
+for known-network discovery. The [native supplicant](../../docs/port-handoff/boot41-bssid.md)
+can select a specific AP or prefer strong 5 GHz on a compatible automatic join. It clears
+the transient selection before DHCP. Initial address retries preserve the association.
+The [native AWDL scheduler](../../docs/port-handoff/boot42-awdl.md) reduces idle
+retunes during a station transfer. On the [S24 Ultra](../../docs/port-handoff/boot43-awdl.md)
+it also releases a shared radio between passive surveys. The
+[resolver](../../docs/port-handoff/native-dns.md) follows the primary network and clears its
+server list while offline. The [AirPlay checks](../../docs/airdrop.md) cover Bonjour after address changes.
+On iKernel, the event stream feeding mDNSResponder stays nonblocking so a drained
+Wi-Fi event cannot hold its resolver lock. The [guest browse command](../../docs/port-handoff/airplay-browse.md)
+checks both multicast groups and the live guest DNS-SD socket.
+
+## Native cellular
+
+On native iKernel, `baseband/backend/serving.rs` borrows a private NAS client
+before QMUX1 carries guest requests. Only a validated Get Serving System reply
+on the physical backend can establish [host-managed firmware](../../docs/cellular.md#host-managed-modem-startup).
+The guest must open its own operating channel. A [separate discovery context](baseband/README.md)
+keeps the NAS watcher alive across guest interface closes. There is no periodic status poll.
+
 ## Into xnuhost (bridges -> booter)
+
+The native Skywalk read filter checks for slots consumed directly in shared memory.
+Once the ring and pending queue are both empty it drains the stale notification under
+the channel lock before rearming the read filter. A defunct channel still delivers EOF.
+
+The Bluetooth bridge clears its connection and LE state on successful HCI Reset completion.
+The hosted Wonder bridge reserves queue space for an AWDL disable command during saturation,
+while bridge shutdown takes priority over queued commands.
+Native iKernel reuses `wifi::awdl::AwdlSession` directly in xnuhost, with a session-owned
+Ethernet TAP feeding the same AWDL protocol core as hosted XNU. See [native AWDL](../../docs/hardware.md#native-ikernel-awdl).
 
 xnuhost depends on the crate (`runtime/xnuhost/Cargo.toml`) and makes the bridges in `runtime/xnuhost/src/session/
 bridges.rs`; `runtime/build.sh` ships `oneios-audio`, `net/oneios-net.sh`, `wifictl` and the other ctl tools in the
@@ -218,15 +249,44 @@ is an upper bound of the speaker's; the helper's `end-to-end` (stderr) is the sp
 timestamps, and the difference is the microphone's and the air's (about 0.5 ms for the phone's speaker to its
 microphone). `not heard` for every click: the media volume at 0, or the microphone silenced.
 
-Since 2026-11-22 (fix-audio-volume-haptics; host-tested, not run on the phone) the helper plays at full scale and
-iOS's volume is the one that counts (applied in the guest, `drivers/audio/README.md`): at the speaker's first open it
+For hosted virtio-snd, iOS applies volume in the guest (`drivers/audio/README.md`). Since 2026-11-22
+(fix-audio-volume-haptics, host-tested only), the helper plays at full scale. At the speaker's first open it
 sets the audio policy's index of USAGE_MEDIA on the speaker to its maximum (libaudioclient's `AudioSystem`, looked
 up by mangled name: `setVolumeIndexForAttributes` with `muted` (Android 16 and later) or without, `get...` and
 `getMaxVolumeIndexForAttributes`) and sets the index it found back when it ends. Only the audio policy's live index
-changes: One UI's saved volume (system_server's settings) is not written, and [I] system_server sets every saved
-index again as it starts, should the return kill the helper first. Lines: `oneios-audio: host volume: One UI's media
+changes: One UI's saved volume (system_server's settings) is not written. Socket closure or a handled SIGTERM,
+SIGINT, or SIGHUP brings the helper through the same restore code. If AudioSystem refuses the temporary
+pin, the helper tries again at the next speaker open. SIGKILL does not run cleanup. Lines: `oneios-audio: host volume: One UI's media
 volume on the speaker was index N of M; set to the maximum for the session: ...`, `... is at its maximum (index N)`,
 `... libaudioclient's AudioSystem volume calls not found (...)`, `... the audio policy did not say ...`, and at the
 end `... put back to index N of M (status S)`. `ONEIOS_AUDIO_HOST_VOLUME=keep`: not touched (One UI's media volume,
 the path before). Beside One UI (system_server runs: `bridgectl audio`) it is not touched either (`... kept:
 system_server runs`): there the volume is AudioService's.
+
+Native iKernel playback starts on the first complete IDAU frame. For 48 kHz interleaved stereo S16,
+`AU_START_PASSTHROUGH` in `AU_START.reserved` tells the helper to copy the volume-adjusted PCM to AAudio
+unchanged, including quiet samples and partial chunks. Native playback keeps One UI's speaker level,
+including mute, across opens and route changes. Hosted virtio-snd keeps its clock correction, fades
+and 500 ms ring.
+
+Native playback targets 32 ms by default (`ONEIOS_AUDIO_TARGET_MS` overrides it). Its initial ring holds
+72,000 stereo frames (1.5 seconds) for bursts. The writer supplies silence while priming and after the
+queue runs dry. A stalled MMAP stream reopens on the mixer and requeues guest frames the server has
+yet to read. On native reopen the ring can grow by up to 24,000 frames to accommodate that tail without
+changing the playback target. A route change can still leave a gap and delay the queued audio.
+
+The native writer starts without waiting for Android's read-only volume report. The helper
+allows only one outstanding report across stream reopens. A new guest START keeps any
+pending reconnect or mixer fallback until the writer has been joined. See the
+[Boot 46 playback measurements and recovery tests](../../docs/port-handoff/boot46-pcm.md).
+
+From `runtime/`, run
+`cargo test --locked -p onebridges --lib native_passthrough` for fake MMAP and mixer reads,
+including a 65,537-frame MMAP burst and the [Boot 39 mixer backlog](../../docs/port-handoff/boot39-audio.md).
+Stage the matching runtime with the rebuilt `bin/oneios-audio`. During playback and after fallback
+check for `PCM passthrough`, `slips +0/-0`, `0 frames of silence cut`, and `0 frames dropped`.
+Listen for separation and distortion during steady playback and after pauses.
+
+The cell bridge distinguishes a modem route from a confirmed data slot.
+See [Identifying the mobile data slot](../../docs/hardware.md#identifying-the-mobile-data-slot)
+for the fallback when Android's telephony registry is unavailable.

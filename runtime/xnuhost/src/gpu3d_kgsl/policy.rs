@@ -405,6 +405,10 @@ pub struct Policy {
     pub top_us: u32,
     pub gov_us: u32,
     pub cold_us: u32,
+    /// Recent cold render miss at Governor. Separate from the moving average so one outlier cannot poison it.
+    cold_miss_us: u32,
+    /// Successful boosted cold renders before we forget this miss and let the existing predictor decide again.
+    cold_miss_left: u8,
     /// a frame's GPU time at the governor's clock during a burst over its time at the top, x16, as measured (0: not
     /// yet; then [`DOWN_GUESS_X16`]). The governor is not at its bottom in a burst: KGSL's ratio (ratio_x16, 12.5 on
     /// the S24 Ultra) said no frame over 0.53 ms at the top would ever fit at 120 Hz, so the level never came down
@@ -479,6 +483,8 @@ const POST_MISS_DECAY_STEP: u32 = 8;
 const MID_DECAY_DELAY: u32 = 32;
 /// After [`MID_DECAY_DELAY`] fast frames at TOP, decay `mid_x16` by 1 every N fast frames toward `mid_hw_x16`.
 const MID_DECAY_STEP: u32 = 4;
+/// Allow the workload to prove it has become cheaper without retrying Governor on every cold frame.
+const COLD_MISS_RECHECK_FRAMES: u8 = 8;
 
 fn avg(avg: u32, sample: u32) -> u32 {
     if avg != 0 {
@@ -508,6 +514,16 @@ impl Policy {
             bg_bound_us: 50_000,
             ..Policy::default()
         }
+    }
+
+    /// Use the guest's refresh when no explicit work-interval deadline is available.
+    pub fn set_refresh_budget(&mut self, hz: u32) -> bool {
+        if !(24..=240).contains(&hz) {
+            return false;
+        }
+        self.budget_us = (1_000_000 + hz / 2) / hz;
+        self.slow_budget_us = self.budget_us.max(16_667);
+        true
     }
 
     /// Enables the 3-tier `Governor <-> Mid <-> Top` ladder using hardware ratio `mid_hw_x16` (`top_hz / mid_hz * 16`).
@@ -727,6 +743,7 @@ impl Policy {
             } else {
                 0
             };
+            let predict = predict.max(self.cold_miss_us);
             if self.has_mid {
                 let mid_too_slow = self.top_us != 0 && self.at_mid(self.top_us) > fit;
                 // Across a brief 100..500 ms stall mid-session (`gap_us < quiet_us`), keep `Top` if we were already
@@ -823,6 +840,12 @@ impl Policy {
         if gpu_us > f.budget_us {
             self.late += 1;
         }
+        if self.mode == Mode::Deadline && f.cold && f.render && f.level != Level::Governor && gpu_us <= fit {
+            self.cold_miss_left = self.cold_miss_left.saturating_sub(1);
+            if self.cold_miss_left == 0 {
+                self.cold_miss_us = 0;
+            }
+        }
         if f.level == Level::Top {
             if f.render {
                 self.top_us = avg(self.top_us, gpu_us);
@@ -874,7 +897,7 @@ impl Policy {
                     && fast_for_hw
                     && (self.misses == 0
                         || (self.fast_at_top >= MID_DECAY_DELAY
-                            && (self.fast_at_top - MID_DECAY_DELAY) % MID_DECAY_STEP == 0))
+                            && (self.fast_at_top - MID_DECAY_DELAY).is_multiple_of(MID_DECAY_STEP)))
                 {
                     self.mid_x16 = (self.mid_x16 - 1).max(hw_ratio);
                 }
@@ -904,7 +927,7 @@ impl Policy {
                     true
                 } else {
                     self.fast_at_top >= POST_MISS_DECAY_DELAY
-                        && (self.fast_at_top - POST_MISS_DECAY_DELAY) % POST_MISS_DECAY_STEP == 0
+                        && (self.fast_at_top - POST_MISS_DECAY_DELAY).is_multiple_of(POST_MISS_DECAY_STEP)
                 };
                 if decay {
                     // A spike at the governor's clock (e.g. during boot) must not lock the GPU at TOP forever:
@@ -983,7 +1006,14 @@ impl Policy {
         if f.render {
             self.gov_us = avg(self.gov_us, gpu_us);
             if f.cold {
-                self.cold_us = avg(self.cold_us, gpu_us);
+                if self.mode == Mode::Deadline && gpu_us > fit {
+                    // An isolated cheap idle history must not hide a fresh miss at Governor. Let the
+                    // cold predictor see it immediately without polluting its long-lived average.
+                    self.cold_miss_us = gpu_us;
+                    self.cold_miss_left = COLD_MISS_RECHECK_FRAMES;
+                } else {
+                    self.cold_us = avg(self.cold_us, gpu_us);
+                }
             } else if self.top_us != 0 {
                 // What the governor's clock costs this work in a burst, against the top's (bounded by KGSL's own ratio).
                 let r = (gpu_us as u64 * 16 / self.top_us as u64).clamp(16, self.ratio_x16.max(16) as u64) as u32;

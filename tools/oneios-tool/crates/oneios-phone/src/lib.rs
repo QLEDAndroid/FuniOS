@@ -7,24 +7,33 @@
 
 pub mod adb;
 pub mod app;
+mod benchmark;
 pub mod checks;
 pub mod cpu;
 pub mod cycle;
 pub mod devices;
+pub mod host;
 pub mod hw;
 pub mod identity;
-pub mod host;
+pub mod ikernel;
+mod install_ipa;
 pub mod kb;
 pub mod local;
 pub mod log;
+mod media_sample;
+mod media_wait;
 pub mod phone;
 pub mod procs;
+mod prune;
 pub mod pull;
 pub mod pulllog;
 pub mod qrtr;
+mod refresh_addons;
+pub mod screenshot;
 pub mod session;
 pub mod sim;
 pub mod sparse;
+pub mod standby;
 pub mod wifi;
 
 pub use checks::{checks_main, ChecksCli};
@@ -43,12 +52,39 @@ pub struct Cli {
 
 #[derive(clap::Subcommand)]
 pub enum Command {
+    /// iDroid's ikernel beside One UI (native runtime bring-up): stage, prepare-root, run, boot, stop, diff, status, log
+    Ikernel {
+        #[command(subcommand)]
+        command: ikernel::Command,
+    },
+    /// Install a signed IPA on an explicitly selected, already paired iOS device, using ideviceinstaller
+    InstallIpa {
+        /// Path to a local .ipa archive
+        ipa: std::path::PathBuf,
+        /// The iOS device UDID shown by libimobiledevice, not the Android ADB serial
+        #[arg(long)]
+        ios_udid: String,
+    },
+    /// Run or report a native-display benchmark (logs stay local)
+    Benchmark {
+        #[command(subcommand)]
+        command: benchmark::Command,
+    },
     /// Root, the host phone (the table entry xnuhost will pick), the installed app, the session, and what
     /// `oneios_root.sh status` says (read only)
     Status {
         /// Again every SECONDS (default 5) until Ctrl-C
         #[arg(long, value_name = "SECONDS", num_args = 0..=1, default_missing_value = "5")]
         watch: Option<u64>,
+    },
+    /// Read-only screen-off case, battery, CPU and suspend metrics as TSV (five seconds between samples)
+    Standby {
+        /// Short label attached to every row (ASCII letters, digits, hyphens or underscores)
+        #[arg(value_parser = standby::parse_label)]
+        label: String,
+        /// Number of samples (2–120)
+        #[arg(value_parser = clap::value_parser!(u32).range(2..=120))]
+        count: u32,
     },
     /// The session's logs by name: print, filter, follow live, save (runs beside a session: read only)
     Log(LogArgs),
@@ -114,9 +150,8 @@ pub enum Command {
         #[arg(long, value_name = "DIR", default_value = "phone-hw")]
         out: String,
     },
-    /// The staged runtime's wifictl as root beside One UI (docs/hardware.md 4a): `p2p` (read only: every radio, Google's
-    /// Wonder radio, the verdicts for AirDrop) and `wonder` (a session on Wonder's raw 802.11 path beside wlan0, AWDL's
-    /// frames counted, everything closed after it and wlan0's link checked)
+    /// Wi-Fi checks as root. Bonjour checks multicast and optionally browses through native iOS.
+    /// The staged wifictl provides p2p and wonder (docs/hardware.md 4a).
     Wifi {
         #[command(subcommand)]
         command: WifiCommand,
@@ -142,10 +177,20 @@ pub enum Command {
         #[arg(long, value_name = "FILE")]
         save: Option<String>,
     },
+    /// One read-only snapshot of native media daemons, their I/O counters and grouped thread waits
+    MediaWaits,
+    /// Offer a quiet generated WAV on a temporary adb loopback URL for a direct Safari playback check
+    MediaSample,
     /// Every process with its CPU share and RAM, read only, with or without a session: the session's own processes,
     /// the fork's watchers, the kernel's threads, and each Android or vendor process that still runs beside iOS (its
     /// init service, and which bridge needs it). docs/plan-ios-first-session.md
     Procs {
+        /// Show the busiest threads of a Linux PID by interval CPU
+        #[arg(long, value_name = "PID", conflicts_with_all = ["kernel", "raw", "from", "sort"])]
+        threads: Option<std::num::NonZeroU32>,
+        /// Profile this native iKernel guest with simpleperf instead (1 to 10 seconds)
+        #[arg(long, requires = "threads", conflicts_with = "top")]
+        sample: bool,
         /// Seconds between the two CPU readings (0: one reading, no CPU figures)
         #[arg(long, value_name = "SECONDS", default_value_t = 5, value_parser = clap::value_parser!(u64).range(0..=600))]
         seconds: u64,
@@ -171,6 +216,20 @@ pub enum Command {
         #[command(subcommand)]
         command: InjectCommand,
     },
+    /// Take the guest's standard iOS screenshot in native takeover and save the new PNG.
+    Screenshot {
+        /// A new PNG output path on this computer.
+        #[arg(long)]
+        out: std::path::PathBuf,
+    },
+    /// With Camera open in native iOS, tap the shutter once and copy the one new photo privately.
+    CameraPhoto {
+        /// New local path without an extension. The command appends .HEIC or .JPG.
+        output_base: std::path::PathBuf,
+        /// Shutter coordinates in screen percentages, X across and Y down.
+        #[arg(long, required = true, num_args = 2, value_names = ["X", "Y"], action = clap::ArgAction::Set)]
+        tap: Vec<f64>,
+    },
     /// Only during a session: the panel's level (/sys/class/backlight/panel0-backlight/brightness)
     Backlight {
         #[command(subcommand)]
@@ -183,6 +242,21 @@ pub enum Command {
         kind: String,
         /// An unpacked runtime package, or files of an image set at their paths
         dir: String,
+    },
+    /// Update the installed image's runtime plug-ins and existing SAPD kit through OneOS with iOS stopped.
+    RefreshAddons {
+        /// Trusted unpacked SAPD kit for the staged release. Private assets stay on the phone.
+        #[arg(long)]
+        sapd_kit: String,
+    },
+    /// Preview obsolete OneOS stage files. Removing kernel.prev discards Restore kernel's fallback.
+    Prune {
+        /// Delete only the exact names specified, after checking the live installation
+        #[arg(long, requires = "names")]
+        apply: bool,
+        /// Stage-relative names printed by the preview
+        #[arg(value_name = "NAME", value_parser = prune::parse_name)]
+        names: Vec<String>,
     },
     /// The sha256 of the staged kernel.kc, its hash list, manifest.json, data.seed's line, xnuhost.conf and the runtime
     Sums,
@@ -264,7 +338,7 @@ pub enum Command {
         #[arg(long)]
         ioslog: bool,
     },
-    /// iOS's own log of one boot without copying the Data store: the runtime's oneios-tool reads the staged store on
+    /// Pull one boot of iOS logs. For a live iKernel takeover use --native. By default the runtime reads the store on
     /// the phone (`ioslog show`), only the gzipped text crosses adb, then `ioslog health`, `ioslog keyboard` and
     /// `ioslog haptics` here (OUT_DIR/ioslog.txt, ioslog-health.txt, ioslog-keyboard.txt, ioslog-haptics.txt). Works beside an
     /// open session (its newest checkpoint, falling back to the live os_log stream if needed; or pass `--live` directly)
@@ -273,12 +347,18 @@ pub enum Command {
         /// The boot: last, or the start of a boot UUID (`ioslog boots`)
         #[arg(long, default_value = "last")]
         boot: String,
-        /// Keep the gzipped text on the phone (STAGE/logs/pull-log.txt.gz)
+        /// Keep the hosted gzip on the phone or the private native archive in OUT_DIR/native on the host
         #[arg(long)]
         keep: bool,
         /// Pull the live os_log stream (session/ioslog.log or logs/ioslog.log) directly without reading data.img
         #[arg(long)]
         live: bool,
+        /// Read only the live iKernel takeover traces newer than session/xnuhost.pid and decode locally
+        #[arg(long, conflicts_with_all = ["boot", "live"])]
+        native: bool,
+        /// Use the matching local dyld_shared_cache_arm64e and its siblings to recover missing strings
+        #[arg(long, requires = "native", value_name = "MAIN")]
+        dyld_cache: Option<std::path::PathBuf>,
     },
     /// stdin to OUT with zero runs as holes (no phone needed)
     SparseWrite {
@@ -369,6 +449,33 @@ pub enum TouchCommand {
 
 #[derive(clap::Subcommand)]
 pub enum WifiCommand {
+    /// Measure a fixed 64 MiB download over the local network from this host to wlan0.
+    Lan {
+        /// Let the PC initiate the connection to a temporary single-use wlan0 listener.
+        #[arg(long)]
+        phone_listen: bool,
+    },
+    /// Read numeric Wi-Fi and transport counters. Compare two snapshots over a foreground transfer.
+    Throughput {
+        /// Measure the interval from a previous --save on this interface and boot
+        #[arg(long, value_name = "FILE")]
+        since: Option<std::path::PathBuf>,
+        /// Write a numeric JSON baseline without device, network or peer names
+        #[arg(long, value_name = "FILE")]
+        save: Option<std::path::PathBuf>,
+    },
+    /// Read wlan0 mDNS memberships and wildcard UDP 5353 counts. No browse unless requested.
+    Bonjour {
+        /// Ask native iOS mDNSResponder to browse AirPlay and RAOP on en0
+        #[arg(long)]
+        browse: bool,
+        /// Browse window in seconds (1 to 30, default 5)
+        #[arg(long, requires = "browse", value_parser = clap::value_parser!(u64).range(1..=30))]
+        seconds: Option<u64>,
+        /// Match an exact receiver name locally. Repeat for more names. Output uses one-based indices.
+        #[arg(long, requires = "browse", value_name = "NAME", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        receiver: Vec<String>,
+    },
     /// `wifictl p2p`: every radio and interface, the Wonder block, the verdicts, Wonder's files (read only), then a summary
     P2p {
         /// The station whose radio the verdicts are for
@@ -406,8 +513,14 @@ pub enum SimCommand {
         #[arg(long, value_name = "FILE")]
         save: Option<String>,
     },
-    /// Pre-switch eSIM & eUICC readiness check (eUICC state, slot-switch mode, active/stored counts, LPA services)
+    /// Show One UI eUICC state and profile counts. Native iOS eSIM provisioning is unavailable
     Esim,
+    /// Read shared host eUICC profile counts during Takeover (no changes)
+    Profiles {
+        /// Physical modem slot to query; this does not select or change the active SIM
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=2))]
+        slot: u8,
+    },
     /// Probe Samsung `rild` AIDL `IRadio*` v2 HALs over `/dev/binder` using `cellctl` (read-only by default; `--live` in a session)
     Probe {
         /// Restrict to slot 1 or 2 (default: both slots)
@@ -430,6 +543,8 @@ pub enum SimCommand {
 
 #[derive(clap::Subcommand)]
 pub enum InjectCommand {
+    /// Press and release the guest's power key once (takeover only).
+    Power,
     /// One tap at X Y (percent of the screen)
     Tap { x: f64, y: f64 },
     /// A swipe from X1 Y1 to X2 Y2 (percent) in STEPS moves over MS milliseconds (defaults 12 and 200: a quick
@@ -443,6 +558,14 @@ pub enum InjectCommand {
         steps: u32,
         #[arg(long, default_value_t = 200)]
         ms: u32,
+    },
+    /// Run a sequence of taps, swipes, power presses, and sleeps in one on-device script (from --file and/or inline args)
+    Seq {
+        /// Optional path to a `.seq` workload script (e.g. bench/extreme-home.seq)
+        #[arg(long, value_name = "FILE")]
+        file: Option<String>,
+        /// Optional inline sequence steps (e.g. "tap 50 50" "sleep 300")
+        steps: Vec<String>,
     },
 }
 
@@ -538,10 +661,16 @@ fn phone_ioslog(serial: Option<&str>, a: IoslogArgs) -> anyhow::Result<()> {
     let filter = log::Filter::new(&a.grep, &[], false, since_secs)?.with_since_utc(since_utc)?;
     let save = match (a.save, a.save_auto) {
         (Some(path), _) => Some(path),
-        (None, true) => Some(log::auto_save_path(&cycle::repo_root().unwrap_or_else(|_| std::path::PathBuf::from(".")))),
+        (None, true) => {
+            Some(log::auto_save_path(&cycle::repo_root().unwrap_or_else(|_| std::path::PathBuf::from("."))))
+        }
         (None, false) => None,
     };
-    log::log(&adb, &log::Options { file: "ioslog".to_string(), tail: a.tail, follow: a.follow, save, analyze: false }, filter)
+    log::log(
+        &adb,
+        &log::Options { file: "ioslog".to_string(), tail: a.tail, follow: a.follow, save, analyze: false },
+        filter,
+    )
 }
 
 fn phone_log(serial: Option<&str>, a: LogArgs) -> anyhow::Result<()> {
@@ -549,11 +678,25 @@ fn phone_log(serial: Option<&str>, a: LogArgs) -> anyhow::Result<()> {
     if a.list {
         return log::list(&adb);
     }
-    let named: Vec<&str> = [("panic", a.panic), ("display", a.display), ("gpu", a.gpu), ("wifi", a.wifi), ("hid", a.hid), ("mem", a.mem), ("pen", a.pen)].iter().filter(|(_, on)| *on).map(|(name, _)| *name).collect();
+    let named: Vec<&str> = [
+        ("panic", a.panic),
+        ("display", a.display),
+        ("gpu", a.gpu),
+        ("wifi", a.wifi),
+        ("hid", a.hid),
+        ("mem", a.mem),
+        ("pen", a.pen),
+    ]
+    .iter()
+    .filter(|(_, on)| *on)
+    .map(|(name, _)| *name)
+    .collect();
     let filter = log::Filter::new(&a.grep, &named, a.markers, a.since)?;
     let save = match (a.save, a.save_auto || a.analyze) {
         (Some(path), _) => Some(path),
-        (None, true) => Some(log::auto_save_path(&cycle::repo_root().unwrap_or_else(|_| std::path::PathBuf::from(".")))),
+        (None, true) => {
+            Some(log::auto_save_path(&cycle::repo_root().unwrap_or_else(|_| std::path::PathBuf::from("."))))
+        }
         (None, false) => None,
     };
     log::log(&adb, &log::Options { file: a.file, tail: a.tail, follow: a.follow, save, analyze: a.analyze }, filter)
@@ -561,9 +704,31 @@ fn phone_log(serial: Option<&str>, a: LogArgs) -> anyhow::Result<()> {
 
 /// Run a parsed command; the exit status.
 pub fn main(cli: Cli) -> i32 {
-    let serial = cli.serial.as_deref();
-    let result = match cli.command {
+    let Cli { serial: named, command } = cli;
+    let serial = named.as_deref();
+    let command = match command {
+        Command::Ikernel { command } => {
+            return match ikernel::main(serial, command) {
+                Ok(status) => status,
+                Err(e) => {
+                    eprintln!("oneios-tool phone ikernel: {e:#}");
+                    1
+                }
+            };
+        }
+        other => other,
+    };
+    let result = match command {
+        Command::InstallIpa { ipa, ios_udid } => {
+            if serial.is_some() {
+                Err(anyhow::anyhow!("install-ipa does not use --serial; choose the paired iOS target with --ios-udid"))
+            } else {
+                install_ipa::run(&ipa, &ios_udid)
+            }
+        }
+        Command::Benchmark { command } => benchmark::execute(serial, command),
         Command::SparseWrite { out, gunzip, expect_size } => phone::sparse_write(&out, gunzip, expect_size),
+        Command::Standby { label, count } => Adb::connect(serial).and_then(|adb| standby::run(&adb, &label, count)),
         Command::Status { watch: None } => Adb::connect(serial).and_then(|adb| phone::status(&adb)),
         Command::Status { watch: Some(seconds) } => Adb::connect(serial).and_then(|adb| {
             log::catch_stop();
@@ -581,18 +746,38 @@ pub fn main(cli: Cli) -> i32 {
         }),
         Command::Log(args) => phone_log(serial, args),
         Command::Ioslog(args) => phone_ioslog(serial, args),
-        Command::Switch { version_code } => Adb::connect(serial).and_then(|adb| phone::switch(&adb, version_code).map(|_| ())),
-        Command::Return { timeout, note } => Adb::connect(serial).and_then(|adb| phone::do_return(&adb, &note, timeout)),
-        Command::DisplayRestart { lib, dex, timeout, kill_after } => {
-            Adb::connect(serial).and_then(|adb| session::display_restart(&adb, &session::Restart { lib, dex, timeout, kill_after }))
+        Command::Switch { version_code } => {
+            Adb::connect(serial).and_then(|adb| phone::switch(&adb, version_code).map(|_| ()))
         }
-        Command::Touch { command: TouchCommand::Status } => Adb::connect(serial).and_then(|adb| session::touch_status(&adb)),
-        Command::Touch { command: TouchCommand::Wake } => Adb::connect(serial).and_then(|adb| session::touch_wake(&adb)),
-        Command::Pen { command: TouchCommand::Status } => Adb::connect(serial).and_then(|adb| session::pen_status(&adb)),
+        Command::Return { timeout, note } => {
+            Adb::connect(serial).and_then(|adb| phone::do_return(&adb, &note, timeout))
+        }
+        Command::DisplayRestart { lib, dex, timeout, kill_after } => Adb::connect(serial)
+            .and_then(|adb| session::display_restart(&adb, &session::Restart { lib, dex, timeout, kill_after })),
+        Command::Touch { command: TouchCommand::Status } => {
+            Adb::connect(serial).and_then(|adb| session::touch_status(&adb))
+        }
+        Command::Touch { command: TouchCommand::Wake } => {
+            Adb::connect(serial).and_then(|adb| session::touch_wake(&adb))
+        }
+        Command::Pen { command: TouchCommand::Status } => {
+            Adb::connect(serial).and_then(|adb| session::pen_status(&adb))
+        }
         Command::Pen { command: TouchCommand::Wake } => Adb::connect(serial).and_then(|adb| session::pen_wake(&adb)),
         Command::Cpu { trace, out } => Adb::connect(serial).and_then(|adb| cpu::cpu(&adb, trace, out.as_deref())),
         Command::Hw { out } => Adb::connect(serial).and_then(|adb| hw::hw(&adb, &out)),
-        Command::Wifi { command: WifiCommand::P2p { station, save } } => Adb::connect(serial).and_then(|adb| wifi::p2p(&adb, &station, &save)),
+        Command::Wifi { command: WifiCommand::Lan { phone_listen } } => {
+            Adb::connect(serial).and_then(|adb| wifi::lan::run(&adb, phone_listen))
+        }
+        Command::Wifi { command: WifiCommand::Throughput { since, save } } => {
+            Adb::connect(serial).and_then(|adb| wifi::throughput::run(&adb, since.as_deref(), save.as_deref()))
+        }
+        Command::Wifi { command: WifiCommand::Bonjour { browse, seconds, receiver } } => {
+            Adb::connect(serial).and_then(|adb| wifi::bonjour::run(&adb, browse, seconds.unwrap_or(5), &receiver))
+        }
+        Command::Wifi { command: WifiCommand::P2p { station, save } } => {
+            Adb::connect(serial).and_then(|adb| wifi::p2p(&adb, &station, &save))
+        }
         Command::Wifi { command: WifiCommand::Wonder { seconds, freq, country, save } } => {
             Adb::connect(serial).and_then(|adb| wifi::wonder(&adb, &wifi::Wonder { seconds, freq, country, save }))
         }
@@ -600,12 +785,20 @@ pub fn main(cli: Cli) -> i32 {
             None => sim::status(&adb, true, &None),
             Some(SimCommand::Status { detail, save }) => sim::status(&adb, detail, &save),
             Some(SimCommand::Esim) => sim::esim(&adb),
+            Some(SimCommand::Profiles { slot }) => sim::profiles(&adb, slot),
             Some(SimCommand::Probe { slot, binary, live, timeout_ms, save }) => {
                 sim::probe(&adb, slot, binary.as_deref(), live, timeout_ms, &save)
             }
         }),
-        Command::Qrtr { sensors, binary, save } => Adb::connect(serial).and_then(|adb| qrtr::qrtr(&adb, sensors, binary.as_deref(), &save)),
-        Command::Procs { seconds, sort, top, kernel, raw, from } => {
+        Command::Qrtr { sensors, binary, save } => {
+            Adb::connect(serial).and_then(|adb| qrtr::qrtr(&adb, sensors, binary.as_deref(), &save))
+        }
+        Command::MediaWaits => media_wait::run(serial),
+        Command::MediaSample => media_sample::run(serial),
+        Command::Procs { seconds, top, threads: Some(pid), sample, .. } => {
+            Adb::connect(serial).and_then(|adb| procs::threads(&adb, pid, seconds, top, sample))
+        }
+        Command::Procs { seconds, sort, top, kernel, raw, from, .. } => {
             let o = procs::Options { seconds, sort, top, kernel, raw, from };
             if o.from.is_some() {
                 procs::procs(None, &o)
@@ -613,23 +806,46 @@ pub fn main(cli: Cli) -> i32 {
                 Adb::connect(serial).and_then(|adb| procs::procs(Some(&adb), &o))
             }
         }
+        Command::Inject { command: InjectCommand::Power } => {
+            Adb::connect(serial).and_then(|adb| session::inject_power(&adb))
+        }
+        Command::Inject { command: InjectCommand::Seq { file, steps } } => {
+            session::dispatch_seq(serial, file.as_deref(), steps)
+        }
         Command::Inject { command } => {
             let g = match command {
+                InjectCommand::Power | InjectCommand::Seq { .. } => unreachable!("handled above"),
                 InjectCommand::Tap { x, y } => session::Gesture::Tap { x, y },
-                InjectCommand::Swipe { x1, y1, x2, y2, steps, ms } => session::Gesture::Swipe { x1, y1, x2, y2, steps, ms },
+                InjectCommand::Swipe { x1, y1, x2, y2, steps, ms } => {
+                    session::Gesture::Swipe { x1, y1, x2, y2, steps, ms }
+                }
             };
             Adb::connect(serial).and_then(|adb| session::inject(&adb, &g))
         }
-        Command::Backlight { command: BacklightCommand::Status } => Adb::connect(serial).and_then(|adb| session::backlight_status(&adb)),
-        Command::Backlight { command: BacklightCommand::Set { level } } => Adb::connect(serial).and_then(|adb| session::backlight_set(&adb, level)),
+        Command::Screenshot { out } => Adb::connect(serial).and_then(|adb| screenshot::run(&adb, &out)),
+        Command::CameraPhoto { output_base, tap } => {
+            Adb::connect(serial).and_then(|adb| screenshot::camera_photo(&adb, &output_base, tap[0], tap[1]))
+        }
+        Command::Backlight { command: BacklightCommand::Status } => {
+            Adb::connect(serial).and_then(|adb| session::backlight_status(&adb))
+        }
+        Command::Backlight { command: BacklightCommand::Set { level } } => {
+            Adb::connect(serial).and_then(|adb| session::backlight_set(&adb, level))
+        }
         Command::Stage { kind, dir } => Adb::connect(serial).and_then(|adb| phone::stage(&adb, &kind, &dir)),
+        Command::RefreshAddons { sapd_kit } => {
+            Adb::connect(serial).and_then(|adb| refresh_addons::refresh(&adb, &sapd_kit))
+        }
+        Command::Prune { names, apply } => Adb::connect(serial).and_then(|adb| prune::run(&adb, &names, apply)),
         Command::Sums => Adb::connect(serial).and_then(|adb| phone::sums_text(&adb).map(|text| print!("{text}"))),
         Command::PullKernel { dir } => Adb::connect(serial).and_then(|adb| phone::pull_kernel(&adb, &dir)),
         Command::ImageCheck => Adb::connect(serial).and_then(|adb| {
             adb.need_root()?;
             phone::image_check(&adb).map(|n| println!("image: manifest.json and the {n} files it lists agree"))
         }),
-        Command::Manifest { dir, out, stage } => Adb::connect(serial).and_then(|adb| phone::manifest_cmd(&adb, &dir, out.as_deref(), stage)),
+        Command::Manifest { dir, out, stage } => {
+            Adb::connect(serial).and_then(|adb| phone::manifest_cmd(&adb, &dir, out.as_deref(), stage))
+        }
         Command::Conf { command } => Adb::connect(serial).and_then(|adb| match command {
             ConfCommand::Show => phone::conf_show(&adb),
             ConfCommand::Push { file, force } => phone::conf_push(&adb, &file, force),
@@ -656,18 +872,27 @@ pub fn main(cli: Cli) -> i32 {
             IdentityCommand::Clear => identity::clear(&adb),
         }),
         Command::SystemApps { command } => Adb::connect(serial).and_then(|adb| phone::system_apps(&adb, command)),
-        Command::Addon { file, cdhashes, remove, backup } => Adb::connect(serial).and_then(|adb| match (remove, backup, file) {
-            (true, _, _) => phone::addon_remove(&adb),
-            (false, Some(dir), _) => phone::addon_backup(&adb, &dir),
-            (false, None, Some(f)) => phone::addon_cmd(&adb, &f, cdhashes.as_deref()),
-            (false, None, None) => Err(anyhow::anyhow!("phone addon FILE, --backup DIR or --remove")),
-        }),
-        Command::PullLog { out_dir, boot, keep, live } => Adb::connect(serial).and_then(|adb| pulllog::pull_log(&adb, &out_dir, &boot, keep, live)),
-        Command::PullData { out, chunk, retries, backoff, stall, verify, restart, ioslog } => Adb::connect(serial).and_then(|adb| {
-            // Ctrl-C ends the chunk that is being copied and says how to go on; the chunks done stay
-            log::catch_stop();
-            pull::pull_data(&adb, &out, &pull::Options { chunk, retries, backoff, stall, verify, restart, ioslog })
-        }),
+        Command::Addon { file, cdhashes, remove, backup } => {
+            Adb::connect(serial).and_then(|adb| match (remove, backup, file) {
+                (true, _, _) => phone::addon_remove(&adb),
+                (false, Some(dir), _) => phone::addon_backup(&adb, &dir),
+                (false, None, Some(f)) => phone::addon_cmd(&adb, &f, cdhashes.as_deref()),
+                (false, None, None) => Err(anyhow::anyhow!("phone addon FILE, --backup DIR or --remove")),
+            })
+        }
+        Command::PullLog { out_dir, native: true, keep, dyld_cache, .. } => {
+            pulllog::pull_native(serial, std::path::Path::new(&out_dir), keep, dyld_cache.as_deref())
+        }
+        Command::PullLog { out_dir, boot, keep, live, .. } => {
+            Adb::connect(serial).and_then(|adb| pulllog::pull_log(&adb, &out_dir, &boot, keep, live))
+        }
+        Command::PullData { out, chunk, retries, backoff, stall, verify, restart, ioslog } => Adb::connect(serial)
+            .and_then(|adb| {
+                // Ctrl-C ends the chunk that is being copied and says how to go on; the chunks done stay
+                log::catch_stop();
+                pull::pull_data(&adb, &out, &pull::Options { chunk, retries, backoff, stall, verify, restart, ioslog })
+            }),
+        Command::Ikernel { .. } => unreachable!("phone ikernel is dispatched above"),
     };
     match result {
         Ok(()) => 0,
@@ -749,11 +974,15 @@ pub fn app_main(cli: AppCli) -> i32 {
         AppCommand::Install { apk, release, repo, dir } => {
             // the checkout is needed only for its build output
             let f = if apk.is_none() && release.is_none() { fork().map(Some) } else { Ok(None) };
-            f.and_then(|f| app::install(f.as_ref(), serial, apk.as_deref(), release.as_deref(), &repo, std::path::Path::new(&dir)))
+            f.and_then(|f| {
+                app::install(f.as_ref(), serial, apk.as_deref(), release.as_deref(), &repo, std::path::Path::new(&dir))
+            })
         }
         AppCommand::StageScripts => fork().and_then(|f| app::stage_scripts(&f, serial)),
         AppCommand::Dir => fork().map(|f| println!("{}", f.dir.display())),
-        AppCommand::Kb { build, check, repo } => fork().and_then(|f| kb::run(std::path::Path::new(&repo), &f.dir, &build, check)),
+        AppCommand::Kb { build, check, repo } => {
+            fork().and_then(|f| kb::run(std::path::Path::new(&repo), &f.dir, &build, check))
+        }
     };
     match result {
         Ok(()) => 0,
@@ -773,6 +1002,41 @@ mod cli_tests {
     struct TestPhoneCli {
         #[command(flatten)]
         cli: Cli,
+    }
+
+    #[test]
+    fn media_waits_is_one_snapshot_without_raw_output() {
+        let cli = TestPhoneCli::try_parse_from(["phone", "--serial", "TEST", "media-waits"]).unwrap();
+        assert!(matches!(cli.cli.command, Command::MediaWaits));
+        assert!(TestPhoneCli::try_parse_from(["phone", "media-waits", "--raw"]).is_err());
+    }
+
+    #[test]
+    fn phone_install_ipa_requires_explicit_ios_target_and_has_no_system_mode() {
+        let udid = "00008030-001A2B3C4D5E6F78";
+        assert!(TestPhoneCli::try_parse_from(["phone", "install-ipa", "App.ipa"]).is_err());
+        assert!(
+            TestPhoneCli::try_parse_from(["phone", "install-ipa", "App.ipa", "--ios-udid", udid, "--system",]).is_err()
+        );
+        let parsed = TestPhoneCli::try_parse_from(["phone", "install-ipa", "App.ipa", "--ios-udid", udid]).unwrap();
+        assert!(matches!(parsed.cli.command, Command::InstallIpa { ios_udid, .. } if ios_udid == udid));
+    }
+
+    #[test]
+    fn phone_standby_requires_a_safe_label_and_bounded_count() {
+        let parsed =
+            TestPhoneCli::try_parse_from(["phone", "--serial", "TEST", "standby", "ios-locked", "60"]).unwrap();
+        assert_eq!(parsed.cli.serial.as_deref(), Some("TEST"));
+        match parsed.cli.command {
+            Command::Standby { label, count } => {
+                assert_eq!(label, "ios-locked");
+                assert_eq!(count, 60);
+            }
+            _ => panic!("expected standby"),
+        }
+        for (label, count) in [("a b", "5"), ("ios", "1"), ("ios", "121")] {
+            assert!(TestPhoneCli::try_parse_from(["phone", "standby", label, count]).is_err());
+        }
     }
 
     #[test]
@@ -806,8 +1070,9 @@ mod cli_tests {
 
         let pull_live = TestPhoneCli::try_parse_from(["phone", "pull-log", "out/live", "--live", "--keep"]).unwrap();
         match pull_live.cli.command {
-            Command::PullLog { out_dir, boot, keep, live } => {
+            Command::PullLog { out_dir, boot, keep, live, native, dyld_cache } => {
                 assert_eq!(out_dir, "out/live");
+                assert!(!native && dyld_cache.is_none());
                 assert_eq!(boot, "last");
                 assert!(keep);
                 assert!(live);
@@ -817,11 +1082,40 @@ mod cli_tests {
     }
 
     #[test]
+    fn camera_photo_requires_a_single_shutter_position() {
+        let parse = |flags: &[&str]| {
+            TestPhoneCli::try_parse_from(["phone", "camera-photo", "out/shot"].into_iter().chain(flags.iter().copied()))
+        };
+        let parsed = parse(&["--tap", "50", "82.5"]).unwrap();
+        assert!(matches!(parsed.cli.command, Command::CameraPhoto { output_base, tap }
+            if output_base == std::path::Path::new("out/shot") && tap == [50.0, 82.5]));
+        assert!(parse(&[]).is_err());
+        assert!(parse(&["--tap", "45"]).is_err());
+        assert!(parse(&["--tap", "50", "82", "--tap", "50", "82"]).is_err());
+    }
+
+    #[test]
+    fn phone_pull_log_native_args_parse() {
+        let parse = |flags: &[&str]| {
+            TestPhoneCli::try_parse_from(["phone", "pull-log", "out/native"].into_iter().chain(flags.iter().copied()))
+        };
+        let cli = parse(&["--native", "--keep", "--dyld-cache", "cache"]).unwrap();
+        assert!(
+            matches!(cli.cli.command, Command::PullLog { native: true, keep: true, dyld_cache: Some(p), .. } if p == std::path::Path::new("cache"))
+        );
+        assert!(parse(&["--native"]).is_ok());
+        assert!(parse(&["--dyld-cache", "cache"]).is_err());
+        assert!(parse(&["--native", "--boot", "last"]).is_err());
+        assert!(parse(&["--native", "--live"]).is_err());
+    }
+
+    #[test]
     fn phone_sim_subcommands_parse() {
         let bare = TestPhoneCli::try_parse_from(["phone", "sim"]).unwrap();
         assert!(matches!(bare.cli.command, Command::Sim { command: None }));
 
-        let st = TestPhoneCli::try_parse_from(["phone", "sim", "status", "--detail", "--save", "/tmp/sim.txt"]).unwrap();
+        let st =
+            TestPhoneCli::try_parse_from(["phone", "sim", "status", "--detail", "--save", "/tmp/sim.txt"]).unwrap();
         match st.cli.command {
             Command::Sim { command: Some(SimCommand::Status { detail, save }) } => {
                 assert!(detail);
@@ -832,8 +1126,14 @@ mod cli_tests {
 
         let esim = TestPhoneCli::try_parse_from(["phone", "sim", "esim"]).unwrap();
         assert!(matches!(esim.cli.command, Command::Sim { command: Some(SimCommand::Esim) }));
+        let profiles = TestPhoneCli::try_parse_from(["phone", "sim", "profiles", "--slot", "2"]).unwrap();
+        assert!(matches!(profiles.cli.command, Command::Sim { command: Some(SimCommand::Profiles { slot: 2 }) }));
+        assert!(TestPhoneCli::try_parse_from(["phone", "sim", "profiles"]).is_err());
+        assert!(TestPhoneCli::try_parse_from(["phone", "sim", "profiles", "--slot", "3"]).is_err());
 
-        let probe = TestPhoneCli::try_parse_from(["phone", "sim", "probe", "--slot", "1", "--live", "--timeout-ms", "1500"]).unwrap();
+        let probe =
+            TestPhoneCli::try_parse_from(["phone", "sim", "probe", "--slot", "1", "--live", "--timeout-ms", "1500"])
+                .unwrap();
         match probe.cli.command {
             Command::Sim { command: Some(SimCommand::Probe { slot, binary, live, timeout_ms, save }) } => {
                 assert_eq!(slot, Some(1));

@@ -23,52 +23,33 @@ const LC_DYLD_CHAINED_FIXUPS: u32 = 0x8000_0034;
 const LC_FILESET_ENTRY: u32 = 0x8000_0035;
 
 fn bytes(data: &[u8], at: usize, count: usize) -> Result<&[u8]> {
-    data.get(
-        at..at
-            .checked_add(count)
-            .ok_or_else(|| anyhow!("Mach-O offset overflow"))?,
-    )
-    .ok_or_else(|| anyhow!("short Mach-O at {at:#x}, need {count} bytes"))
+    data.get(at..at.checked_add(count).ok_or_else(|| anyhow!("Mach-O offset overflow"))?)
+        .ok_or_else(|| anyhow!("short Mach-O at {at:#x}, need {count} bytes"))
 }
 
 fn u32_at(data: &[u8], at: usize) -> Result<u32> {
-    Ok(u32::from_le_bytes(
-        bytes(data, at, 4)?.try_into().expect("four bytes"),
-    ))
+    Ok(u32::from_le_bytes(bytes(data, at, 4)?.try_into().expect("four bytes")))
 }
 
 fn i32_at(data: &[u8], at: usize) -> Result<i32> {
-    Ok(i32::from_le_bytes(
-        bytes(data, at, 4)?.try_into().expect("four bytes"),
-    ))
+    Ok(i32::from_le_bytes(bytes(data, at, 4)?.try_into().expect("four bytes")))
 }
 
 fn u64_at(data: &[u8], at: usize) -> Result<u64> {
-    Ok(u64::from_le_bytes(
-        bytes(data, at, 8)?.try_into().expect("eight bytes"),
-    ))
+    Ok(u64::from_le_bytes(bytes(data, at, 8)?.try_into().expect("eight bytes")))
 }
 
 fn put_u32(data: &mut [u8], at: usize, value: u32) -> Result<()> {
     let size = data.len();
-    data.get_mut(
-        at..at
-            .checked_add(4)
-            .ok_or_else(|| anyhow!("Mach-O offset overflow"))?,
-    )
-    .ok_or_else(|| anyhow!("short Mach-O write at {at:#x} of {size:#x}"))?
-    .copy_from_slice(&value.to_le_bytes());
+    data.get_mut(at..at.checked_add(4).ok_or_else(|| anyhow!("Mach-O offset overflow"))?)
+        .ok_or_else(|| anyhow!("short Mach-O write at {at:#x} of {size:#x}"))?
+        .copy_from_slice(&value.to_le_bytes());
     Ok(())
 }
 
 fn cstr(data: &[u8], at: usize) -> Result<&[u8]> {
-    let tail = data
-        .get(at..)
-        .ok_or_else(|| anyhow!("string starts outside Mach-O"))?;
-    let end = tail
-        .iter()
-        .position(|byte| *byte == 0)
-        .ok_or_else(|| anyhow!("unterminated Mach-O string"))?;
+    let tail = data.get(at..).ok_or_else(|| anyhow!("string starts outside Mach-O"))?;
+    let end = tail.iter().position(|byte| *byte == 0).ok_or_else(|| anyhow!("unterminated Mach-O string"))?;
     Ok(&tail[..end])
 }
 
@@ -90,11 +71,7 @@ fn architecture(name: &str) -> Result<u32> {
     }
 }
 
-fn symbols(
-    data: &[u8],
-    symtab: Option<(u32, u32, u32, u32)>,
-    names: &[&[u8]],
-) -> Result<HashMap<Vec<u8>, u64>> {
+fn symbols(data: &[u8], symtab: Option<(u32, u32, u32, u32)>, names: &[&[u8]]) -> Result<HashMap<Vec<u8>, u64>> {
     let wanted: HashSet<&[u8]> = names.iter().copied().collect();
     let mut found = HashMap::new();
     let Some((symoff, nsyms, stroff, _)) = symtab else {
@@ -115,25 +92,16 @@ fn symbols(
 
 fn seal_data(data: &mut [u8], kernel_args: &str, arch: &str) -> Result<Value> {
     for argument in kernel_args.split_whitespace() {
-        let name = argument
-            .trim_start_matches('-')
-            .split('=')
-            .next()
-            .unwrap_or_default();
+        let name = argument.trim_start_matches('-').split('=').next().unwrap_or_default();
         if matches!(name, "validation_disables" | "serverperfmode" | "lcks") {
             bail!("{argument} flips static_if keys at boot that this seal does not model");
         }
     }
     let subtype = architecture(arch)?;
-    let (mut magic, mut cpu, mut cpu_subtype, mut kind) = (
-        u32_at(data, 0)?,
-        u32_at(data, 4)?,
-        u32_at(data, 8)?,
-        u32_at(data, 12)?,
-    );
+    let (mut magic, mut cpu, mut cpu_subtype, mut kind) =
+        (u32_at(data, 0)?, u32_at(data, 4)?, u32_at(data, 8)?, u32_at(data, 12)?);
     let mut header = 0usize;
-    if (magic, cpu, cpu_subtype & 0xff, kind) == (MH_MAGIC_64, CPU_TYPE_ARM64, subtype, MH_FILESET)
-    {
+    if (magic, cpu, cpu_subtype & 0xff, kind) == (MH_MAGIC_64, CPU_TYPE_ARM64, subtype, MH_FILESET) {
         let mut offset = 32usize;
         for _ in 0..u32_at(data, 16)? {
             let command = u32_at(data, offset)?;
@@ -147,9 +115,7 @@ fn seal_data(data: &mut [u8], kernel_args: &str, arch: &str) -> Result<Value> {
                     header = u64_at(data, offset + 16)? as usize;
                 }
             }
-            offset = offset
-                .checked_add(length)
-                .ok_or_else(|| anyhow!("Mach-O command overflow"))?;
+            offset = offset.checked_add(length).ok_or_else(|| anyhow!("Mach-O command overflow"))?;
         }
         if header == 0 {
             bail!("Kernel collection has no com.apple.kernel entry");
@@ -159,8 +125,7 @@ fn seal_data(data: &mut [u8], kernel_args: &str, arch: &str) -> Result<Value> {
         cpu_subtype = u32_at(data, header + 8)?;
         kind = u32_at(data, header + 12)?;
     }
-    if (magic, cpu, cpu_subtype & 0xff, kind) != (MH_MAGIC_64, CPU_TYPE_ARM64, subtype, MH_EXECUTE)
-    {
+    if (magic, cpu, cpu_subtype & 0xff, kind) != (MH_MAGIC_64, CPU_TYPE_ARM64, subtype, MH_EXECUTE) {
         bail!("Expected a source-built {arch} MH_EXECUTE kernel or a collection of one");
     }
     if !data
@@ -204,11 +169,12 @@ fn seal_data(data: &mut [u8], kernel_args: &str, arch: &str) -> Result<Value> {
                     let segment_name = fixed_name(bytes(data, section + 16, 16)?);
                     let address = u64_at(data, section + 32)?;
                     let size = u64_at(data, section + 40)?;
-                    let position = u32_at(data, section + 56)?;
-                    sections.insert(
-                        (segment_name.clone(), section_name.clone()),
-                        (address, size, position),
-                    );
+                    // struct section_64: the file offset is at 48; reloff follows at 56 and nreloc at 60.
+                    // Reading 56 took the relocation offset as the file position, so a real archive's __text
+                    // and __fips_hmacs positions were wrong and the seal failed with "Runtime header-relative
+                    // text mapping differs from the POST file-offset contract" (an S25 Ultra build, 2026-12-10).
+                    let position = u32_at(data, section + 48)?;
+                    sections.insert((segment_name.clone(), section_name.clone()), (address, size, position));
                     if section_name == b"__text"
                         && matches!(segment_name.as_slice(), b"__TEXT" | b"__TEXT_EXEC")
                         && code.is_none()
@@ -225,14 +191,11 @@ fn seal_data(data: &mut [u8], kernel_args: &str, arch: &str) -> Result<Value> {
             }
             _ => {}
         }
-        offset = offset
-            .checked_add(length)
-            .ok_or_else(|| anyhow!("Mach-O command overflow"))?;
+        offset = offset.checked_add(length).ok_or_else(|| anyhow!("Mach-O command overflow"))?;
     }
     let (code_offset, code_size, code_address) =
         code.ok_or_else(|| anyhow!("Missing real provider code or POST HMAC field"))?;
-    let integrity =
-        integrity.ok_or_else(|| anyhow!("Missing real provider code or POST HMAC field"))?;
+    let integrity = integrity.ok_or_else(|| anyhow!("Missing real provider code or POST HMAC field"))?;
     let base = segments
         .iter()
         .find(|(name, _, _)| name == b"__TEXT")
@@ -241,31 +204,19 @@ fn seal_data(data: &mut [u8], kernel_args: &str, arch: &str) -> Result<Value> {
     if code_address as i128 - base as i128 != code_offset as i128 - header as i128 {
         bail!("Runtime header-relative text mapping differs from the POST file-offset contract");
     }
-    let code_end = code_offset
-        .checked_add(code_size as usize)
-        .ok_or_else(|| anyhow!("POST code range overflow"))?;
+    let code_end = code_offset.checked_add(code_size as usize).ok_or_else(|| anyhow!("POST code range overflow"))?;
     if code_offset <= integrity && integrity < code_end {
         bail!("HMAC field must be outside the hashed instructions");
     }
     bytes(data, code_offset, code_size as usize)?;
     bytes(data, integrity, 32)?;
 
-    let flips: [&[u8]; 2] = [
-        b"_static_if_test_key_true_to_false_jump_key",
-        b"_static_if_test_key_false_to_true_jump_key",
-    ];
-    let present = symbols(
-        data,
-        symtab,
-        &[b"_static_if_tests_setup", flips[0], flips[1]],
-    )?;
+    let flips: [&[u8]; 2] =
+        [b"_static_if_test_key_true_to_false_jump_key", b"_static_if_test_key_false_to_true_jump_key"];
+    let present = symbols(data, symtab, &[b"_static_if_tests_setup", flips[0], flips[1]])?;
     let mut patched = 0u64;
     if present.contains_key(b"_static_if_tests_setup".as_slice()) && header == 0 {
-        let target_mask = if chained {
-            0x3fff_ffff
-        } else {
-            0x07ff_ffff_ffff
-        };
+        let target_mask = if chained { 0x3fff_ffff } else { 0x07ff_ffff_ffff };
         let keys: HashSet<u64> = flips
             .iter()
             .filter_map(|name| present.get(*name))
@@ -278,9 +229,7 @@ fn seal_data(data: &mut [u8], kernel_args: &str, arch: &str) -> Result<Value> {
             .get(&(b"__DATA_CONST".to_vec(), b"__static_if".to_vec()))
             .or_else(|| sections.get(&(b"__BOOTDATA".to_vec(), b"__static_if".to_vec())))
             .copied()
-            .ok_or_else(|| {
-                anyhow!("static_if test initializer present without the entry section")
-            })?;
+            .ok_or_else(|| anyhow!("static_if test initializer present without the entry section"))?;
         for entry in (0..size).step_by(16) {
             let at = position as usize + entry as usize;
             let delta = i32_at(data, at)?;
@@ -294,23 +243,17 @@ fn seal_data(data: &mut [u8], kernel_args: &str, arch: &str) -> Result<Value> {
                 continue;
             }
             let site = code_offset as i128 + point - code_address as i128;
-            let site =
-                usize::try_from(site).map_err(|_| anyhow!("static_if site is outside the file"))?;
+            let site = usize::try_from(site).map_err(|_| anyhow!("static_if site is outside the file"))?;
             let current = u32_at(data, site)?;
             let branch = 0x1400_0000 | ((target as u32 >> 2) & 0x03ff_ffff);
-            let (expected, final_instruction) = if link & 1 != 0 {
-                (branch, 0xd503_201f)
-            } else {
-                (0xd503_201f, branch)
-            };
+            let (expected, final_instruction) =
+                if link & 1 != 0 { (branch, 0xd503_201f) } else { (0xd503_201f, branch) };
             if current == final_instruction {
                 patched += 1;
                 continue;
             }
             if current != expected {
-                bail!(
-                    "static_if site {point:#x} holds {current:#010x}, not the emitted instruction"
-                );
+                bail!("static_if site {point:#x} holds {current:#010x}, not the emitted instruction");
             }
             put_u32(data, site, final_instruction)?;
             patched += 1;
@@ -338,8 +281,7 @@ fn report_path(path: &Path) -> PathBuf {
 
 pub fn seal_file(path: &Path, kernel_args: &str, arch: &str) -> Result<Value> {
     let mut data = std::fs::read(path).with_context(|| path.display().to_string())?;
-    let report =
-        seal_data(&mut data, kernel_args, arch).with_context(|| path.display().to_string())?;
+    let report = seal_data(&mut data, kernel_args, arch).with_context(|| path.display().to_string())?;
     std::fs::write(path, &data).with_context(|| path.display().to_string())?;
     let report_path = report_path(path);
     let text = json::dumps(&report, Some(2), false) + "\n";
@@ -393,7 +335,9 @@ mod tests {
         name(data, section + 16, segment_name);
         put64(data, section + 32, address);
         put64(data, section + 40, size);
-        put(data, section + 56, position);
+        put(data, section + 48, position); // section_64.offset (reloff is at 56)
+        put(data, section + 56, 0xdead_beef); // reloff: a reader that takes 56 for the offset gets this
+        put(data, section + 60, 1); // nreloc
     }
 
     fn fixture() -> Vec<u8> {
@@ -405,16 +349,7 @@ mod tests {
         put(&mut data, 16, 2);
         put(&mut data, 20, 304);
         segment(&mut data, 32, b"__TEXT", 0x1000, b"__text", 0x1200, 64, 512);
-        segment(
-            &mut data,
-            184,
-            b"__DATA_CONST",
-            0x2000,
-            b"__fips_hmacs",
-            0x2000,
-            32,
-            576,
-        );
+        segment(&mut data, 184, b"__DATA_CONST", 0x2000, b"__fips_hmacs", 0x2000, 32, 576);
         for (index, byte) in (0x20..0x60).enumerate() {
             data[512 + index] = byte;
         }
@@ -437,7 +372,9 @@ mod tests {
         name(&mut data, section + 16, b"__DATA_CONST");
         put64(&mut data, section + 32, 0x3000);
         put64(&mut data, section + 40, 32);
-        put(&mut data, section + 56, 608);
+        put(&mut data, section + 48, 608); // section_64.offset (reloff is at 56)
+        put(&mut data, section + 56, 0xdead_beef); // reloff, as above
+        put(&mut data, section + 60, 1); // nreloc
 
         // One branch becomes NOP; one NOP becomes a branch. Their links select the two test keys.
         put(&mut data, 608, (0x1204i32 - 0x3000) as u32);
@@ -457,14 +394,8 @@ mod tests {
         put(&mut data, 432, stroff as u32);
         let symbols = [
             (b"_static_if_tests_setup".as_slice(), 0x1200),
-            (
-                b"_static_if_test_key_true_to_false_jump_key".as_slice(),
-                0x4000,
-            ),
-            (
-                b"_static_if_test_key_false_to_true_jump_key".as_slice(),
-                0x4004,
-            ),
+            (b"_static_if_test_key_true_to_false_jump_key".as_slice(), 0x4000),
+            (b"_static_if_test_key_false_to_true_jump_key".as_slice(), 0x4004),
         ];
         let mut strings = vec![0u8];
         for (index, (symbol, value)) in symbols.iter().enumerate() {
@@ -488,12 +419,7 @@ mod tests {
     fn static_if_sites_are_patched_before_hashing() {
         let mut data = with_static_if();
         let report = seal_data(&mut data, "", "arm64e").unwrap();
-        assert_eq!(
-            report
-                .get("static_if_sites_prepatched")
-                .and_then(Value::as_u64),
-            Some(2)
-        );
+        assert_eq!(report.get("static_if_sites_prepatched").and_then(Value::as_u64), Some(2));
         assert_eq!(u32_at(&data, 516).unwrap(), 0xd503_201f);
         assert_eq!(u32_at(&data, 520).unwrap(), 0x1400_0000);
         assert_eq!(&data[576..608], &hmac_zero(&data[512..576]));
@@ -509,27 +435,11 @@ mod tests {
         let report = seal_data(&mut data, "", "arm64e").unwrap();
         let expected = hmac_zero(&data[512..576]);
         assert_eq!(&data[576..608], &expected);
-        assert_eq!(
-            report.get("code_file_offset").and_then(Value::as_str),
-            Some("0x200")
-        );
+        assert_eq!(report.get("code_file_offset").and_then(Value::as_str), Some("0x200"));
         assert_eq!(report.get("code_bytes").and_then(Value::as_u64), Some(64));
-        assert_eq!(
-            report.get("hmac_file_offset").and_then(Value::as_str),
-            Some("0x240")
-        );
-        assert_eq!(
-            report
-                .get("static_if_sites_prepatched")
-                .and_then(Value::as_u64),
-            Some(0)
-        );
-        assert_eq!(
-            report
-                .get("runtime_selftests_executed")
-                .and_then(Value::as_bool),
-            Some(false)
-        );
+        assert_eq!(report.get("hmac_file_offset").and_then(Value::as_str), Some("0x240"));
+        assert_eq!(report.get("static_if_sites_prepatched").and_then(Value::as_u64), Some(0));
+        assert_eq!(report.get("runtime_selftests_executed").and_then(Value::as_bool), Some(false));
         let sealed = data.clone();
         let second = seal_data(&mut data, "", "arm64e").unwrap();
         assert_eq!(data, sealed);
@@ -546,9 +456,7 @@ mod tests {
         let report = seal_file(&path, "", "arm64e").unwrap();
         assert!(
             report_path.ends_with("oneios-source-crypto-test.macho.crypto-hmac.json")
-                || report_path
-                    .to_string_lossy()
-                    .contains(".macho.crypto-hmac.json")
+                || report_path.to_string_lossy().contains(".macho.crypto-hmac.json")
         );
         let written = std::fs::read_to_string(&report_path).unwrap();
         assert_eq!(written, json::dumps(&report, Some(2), false) + "\n");
@@ -563,14 +471,8 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("flips static_if keys"));
-        assert!(seal_data(&mut data, "", "arm64")
-            .unwrap_err()
-            .to_string()
-            .contains("source-built arm64"));
+        assert!(seal_data(&mut data, "", "arm64").unwrap_err().to_string().contains("source-built arm64"));
         data[608] = b'X';
-        assert!(seal_data(&mut data, "", "arm64e")
-            .unwrap_err()
-            .to_string()
-            .contains("source-provider bootstrap"));
+        assert!(seal_data(&mut data, "", "arm64e").unwrap_err().to_string().contains("source-provider bootstrap"));
     }
 }

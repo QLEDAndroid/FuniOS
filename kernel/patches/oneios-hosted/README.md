@@ -625,9 +625,10 @@ No numbered patch: an archive (`oneios-tool kernel gen hid`, hooked into `kernel
 `oneios_hid_input_start`, is the last call of `oneios_drivers_start` (`drivers/bridge/OneiOSBridge.c`).
 `hid/README.md` has the files, the evidence for the layout header, the buttons table and the log lines.
 
-- `hid/OriginalHidDeviceABI.h`: the layout of the collection's original `IOHIDDevice` (24A446 iPhone18,2), checked
-  at every build against what the kernelcache says (`hid/IOHIDDevice-24A446-v54.json`): 207 vtable slots with their
-  pointer-authentication discriminators, 0xd0 bytes. Any driver that subclasses `IOHIDDevice` includes it.
+- `hid/OriginalHidDeviceABI.h`: the layout of the collection's original `IOHIDDevice` (iPhone18,2, 24B156's
+  record by default with 24A446's beside it), checked at every build against what the kernelcache says
+  (`hid/IOHIDDevice-<build>-v54.json`): 207 vtable slots with their pointer-authentication discriminators, 0xd0 bytes.
+  Any driver that subclasses `IOHIDDevice` includes it.
 - UniXNU's NativeHidInput as two devices (touch screen, buttons) fed by UniXNU-droidvm's virtio-input transport
   from xnuhost's `/arm-io/input-0`; `drivers/brightness/OneiOSALSDevice.cpp` built against the same header.
 - It needs three pairs in the collection that were wrong or missing until 2026-11-11 (fable-prelink has them):
@@ -1618,8 +1619,8 @@ AVFCapture's AVGestalt finds V54 in its table of 41 iPhone models and answers it
 VirtualAudio's RoutingSettings_N71 then builds a webcam subport with no DSP list (input processing is off here).
 `docs/hardware.md` 7, "The model name stopped all audio", has the code read in the shared cache.
 
-The loader now gives "OneiOSAP" (xnuhost's `camera-model=`, `docs/booter.md`), in no AVGestalt table; CMCapture's
-folder for it is `OneiOS` (the name less "AP"). The patch (`bsd/kern/kern_exec.c`, `oneios_cmcapture_model`, in
+The loader now gives "ONEIOSV54AP" (xnuhost's `camera-model=`, `docs/booter.md`; "OneiOSAP" until 2026-12-10), in no AVGestalt table; CMCapture's
+folder for it is `ONEIOSV54` (the name less "AP"). The patch (`bsd/kern/kern_exec.c`, `oneios_cmcapture_model`, in
 `native_gpu_addon_prepare` after 0078's `oneios_audio_tunings`): it reads `/product unique-model` from the device tree,
 takes the name less "AP" (letters and digits only), and when `CMCapture.framework/NAME/AVCaptureSession.plist` is not
 there it makes `/private/var/oneios/addons/CMCapture` (and its parents) with one link `NAME -> V54` (made when missing;
@@ -1631,8 +1632,8 @@ then). Stage 4 proves the sealed `V54/AVCaptureSession.plist` is still seen thro
 - No `unique-model` (no camera listed): `no /product unique-model (no camera): nothing to do`.
 - `oneios-cmcapture-model=0`: off; `=NAME`: the link points at `CMCapture.framework/NAME` instead of `V54`.
 - One line: `oneios-cmcapture-model: /private/var/oneios/addons/CMCapture over
-  /System/Library/PrivateFrameworks/CMCapture.framework: OneiOS -> V54 (link made 0), stage 5, status 0 (stage 5 status
-  0: mounted, V54's tables visible as OneiOS's)`.
+  /System/Library/PrivateFrameworks/CMCapture.framework: ONEIOSV54 -> V54 (link made 0), stage 5, status 0 (stage 5 status
+  0: mounted, V54's tables visible as ONEIOSV54's; "OneiOS -> V54" with the default before 2026-12-10)`.
 
 Numbered 0088: 0087 was the last number on main and on every open branch (`git branch -r`, 2026-11-23).
 Tested (the build laptop, 2026-11-23): `HOSTED_OUT=cammodel ONEIOS_CRYPTO=original HOSTED_SERIES=<this series>
@@ -2876,8 +2877,9 @@ the registry (`OneiOSFairPlayDeviceId`, `OneiOSFairPlayDeviceType(Model)` etc.).
   because the `/arm-io` nubs are not registered yet then [U]), so every phone had the same root. It now reads `oneios,volume-uuid` and `oneios,sha256` from the
   device-tree plane's `/arm-io/data-store` (`IORegistryEntry::fromPath(..., gIODTPlane)`, there from `InitIOKit`)
   first, the service lookup second. `kernel/tests/host.sh` checks the order. Not booted: the proof is the start line
-  `device root derived from the Data store's identity`. (adid's Anisette does not use this service:
-  docs/userland.md 4c.)
+  `device root derived from the Data store's identity`. (adid's Anisette **does** use this service: it opens
+  FairPlayIOKit and calls selector 100, `docs/userland.md` 4c and the 2026-12-10 entry below; the earlier claim
+  here that it does not was corrected on 2026-12-10.)
 
 ## 0119-gpu-open-answer-as.patch (2026-12-03, the backboardd crash-loop hotfix)
 
@@ -3147,6 +3149,22 @@ cloning unsigned user-client vtables. S24 Ultra defaults stay unchanged (`oneios
 phone boot compares `frame:`, `touch:`, and `thermal:` lines. Proof line when enabled:
 `oneios-display: relbuf_info enabled (oneios-display-relbuf=1, SupportRelbufInfoCb=1)`.
 
+**FairPlay selector 100 — adid's Anisette provisioning (2026-12-10, from a live S24 Ultra issue report).** A boot
+where App Store and Weather browsed but Apple ID sign-in failed (`Verification Failed. An unknown error occurred.`)
+logged `adid` calling FairPlayIOKit selector **100** `(in=144 out=144)`; the bridge's `0xe00002c7` made
+`ADIProvisioningEnd` fail `-43004`. On boot 24A446 that bridge log line was never in the pulled ioslog (fairplayd
+never reached a selector there), so this is the first client-side evidence of a high selector, and it fixes the
+claim in `docs/userland.md` 4c that "adid does not use this service". The 144-byte buffer is the multiplexed FairPlay
+RPC frame selector 21 stages (`[u32 handler/sub-op][u8 hdr[20]][u8 payload N][u32 payloadLen][i32 status]`), so
+`OneiOSFairPlay.cpp` now answers it in place: the self-signed `OFP1` identity certificate into the payload, then the
+consumed length and a success status at the tail; a smaller query (>= 4 bytes) gets the 4-byte version/status word.
+Serviceable with the software identity, so it is answered rather than refused; content keys stay refused. `fetchplay`
+selector 100 is published in the registry (`OneiOSFairPlayProvisioningSelector`). Host-tested (`kernel/tests/host.sh`
+pins the number, the dispatch, the frame and the registry property; `cargo test -p oneios-corefp` pins the mirrored
+table). **Not phone-booted**: the proof line is `oneios-fairplay: selector 100 (provisioning (adid)) from adid: 0x0`
+then `ADIProvisioningEnd` without `failed`. The static ABI pass (`fairplay/ABI-fairplayd.md`) could not read it
+because selectors above the four spilled immediates are obfuscator-computed.
+
 **AppleKeyStore (`keystore/OneiOSKeyStoreSelectors.inc`, `OneiOSKeyStore.cpp`, `build_oneios_keystore.rs`).** Ported
 from `brunostjohn/ios-on-switch-lmao` (`AKSSelectors.h`, `NativeKeyStoreEvents.cpp`, `BSD-2-Clause-Patent`, commit
 `9f681c3358`): adds iOS 27 selectors `8` (`aks_lock_device`), `23` (`aks_get_bag_uuid`, stable per-device RFC 9562
@@ -3174,3 +3192,24 @@ Ported from `emiliauh/OneiOS@10fc36d8d9` (originally `0127` there, renumbered an
 - Adds a lasting bounded `ENOTSUP` logger (`oneios_log_mac_syscall_enotsup` in `security/mac_base.c`, gated on `error == ENOTSUP` before evaluating caller args, capped at 32 lines per boot, zero output when no `ENOTSUP` occurs, opt-out `oneios-mac-enotsup=0`) reporting `oneios-mac-syscall: <proc>[<pid>] __mac_syscall("<policy>", <call>) -> ENOTSUP (<stage>)`.
 
 **Tested:** `kernel/tests/host.sh` (`tests/test_container_fix.c` + invariants), `.github/scripts/check-invariants.sh`, and zero-offset `git apply --check` against XNU `12377.121.6` + `0001..0128`. **Host-tested only, not phone-booted.**
+
+## 0130-boot-line-4096.patch (a 4096-byte boot-args line, 2026-12-08)
+
+**Why.** Apple's arm64 `boot_args` carries a 1024-byte command line. The S25 Ultra's host row already used about 1000
+bytes, so its job list had no room for `com.apple.biomed` (86-99% of one CPU for a whole session in emiliauh's SM-S938
+logs) and `com.apple.modelcatalogd`. The owner asked for at least four times the room.
+
+**What it changes.** Under `XNU_HOSTED`, `BOOT_LINE_LENGTH` in `pexpert/pexpert/arm64/boot.h` is 4096. `struct
+boot_args` grows to 0x1080 bytes, with `bootFlags` at 0x1070 and `memSizeActual` at 0x1078. genassym's
+`BA_BOOT_FLAGS`/`BA_MEM_SIZE` (`start.s`), `PE_boot_args()`, `kern.bootargs` (a 4 KiB buffer on the sysctl's stack),
+stackshot's copy and IONVRAM's size check all take the new size from the header. `static_if_init` and
+`PE_parse_boot_argn` read the line up to its NUL. `pexpert/arm/pe_bootargs.c` exports `const uint32_t
+oneios_boot_line_length = BOOT_LINE_LENGTH`, which nothing in the kernel reads. xnuhost (`runtime/xnuhost/src/session/board.rs`)
+looks the symbol up in the collection and asks the loader for the 4096-byte layout (`BootRequest::long_boot_args`).
+Without the symbol (an older kernel) it keeps the 1024-byte layout and `config::fit_old_kernel` drops labels from the
+end of the last `oneios-disable-jobs-add=` list until the line fits (docs/booter.md 1). 0125's `more[512]` and 0093's
+`labels[1024]` still bound that list: the S25 Ultra's list is 185 bytes, and the default list plus it is about 0.8 KiB.
+
+**Tested:** `git apply --check` against xnu-12377.121.6's `boot.h` and `pe_bootargs.c`, which no earlier patch in
+the UniXNU or hosted series touches; host tests (`runtime/host-tests.sh`: loader layouts at 608, 1024 and 4096,
+`config::tests::old_kernel_line`; `kernel/tests/host.sh`). **Not built into a kernel yet, not booted.**

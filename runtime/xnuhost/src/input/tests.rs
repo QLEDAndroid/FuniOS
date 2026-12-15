@@ -296,3 +296,76 @@ fn touch_log_reports_merged_counter() {
         "expected input: touch: line with merged 2, got: {lines:?}"
     );
 }
+
+#[test]
+fn native_wake_requires_the_selected_exclusive_touchscreen_and_real_evdev_capability() {
+    let mut keys = [0; 96];
+    keys[usize::from(KEY_WAKEUP) / 8] = 1 << (KEY_WAKEUP % 8);
+    assert!(native_wake_source(true, true, true, true, "sec_touchscreen", &keys));
+    assert!(!native_wake_source(false, true, true, true, "sec_touchscreen", &keys));
+    assert!(!native_wake_source(true, false, true, true, "sec_touchscreen", &keys));
+    assert!(!native_wake_source(true, true, false, true, "sec_touchscreen", &keys));
+    assert!(!native_wake_source(true, true, true, false, "sec_touchscreen", &keys));
+    assert!(!native_wake_source(true, true, true, true, "external-touch", &keys));
+    assert!(!native_wake_source(true, true, true, true, "sec_touchscreen", &[0; 96]));
+}
+
+#[test]
+fn native_wake_maps_one_power_pair_only_with_panel_off() {
+    let mut g = Guest::new(54);
+    let mut s = Source::new(g.dev.clone(), "touch", true);
+    let burst = [ev(0, EV_KEY, KEY_WAKEUP, 1), ev(0, EV_KEY, KEY_WAKEUP, 2), ev(0, EV_KEY, KEY_WAKEUP, 0)];
+    s.feed_with_display(&burst, 1, 1, 1_000_000_000, false);
+    assert!(g.take().is_empty());
+    s.wake_gesture = true;
+    s.feed_with_display(&burst, 2, 2, 1_000_000_000, true);
+    assert!(g.take().is_empty());
+    s.feed_with_display(&burst, 3, 3, 1_000_000_000, false);
+    assert_eq!(
+        g.take(),
+        vec![(EV_KEY, KEY_POWER, 1), (EV_SYN, SYN_REPORT, 0), (EV_KEY, KEY_POWER, 0), (EV_SYN, SYN_REPORT, 0)]
+    );
+    s.feed_with_display(&burst, 4, 4, 1_000_000_000, false);
+    assert!(g.take().is_empty());
+    s.feed_with_display(&burst, WAKE_REPEAT_NS + 4, 5, 1_000_000_000, false);
+    assert_eq!(g.take().len(), 4);
+}
+
+#[test]
+fn input_poll_unwatches_disconnected_fd_and_keeps_live_source() {
+    let stop = stop_event().unwrap();
+    let (live, live_peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let (dead, dead_peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let mut fds = [&stop as &dyn AsRawFd, &dead, &live].map(|fd| libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    drop(dead_peer);
+    assert!(matches!(poll_input(&mut fds, 0).unwrap(), PollInput::Continue));
+    assert_eq!(fds[1].fd, -1, "do not poll a disconnected source again");
+    assert_eq!(fds[1].revents, 0);
+    assert_eq!(fds[2].fd, live.as_raw_fd());
+    std::io::Write::write_all(&mut &live_peer, &[1]).unwrap();
+    assert!(matches!(poll_input(&mut fds, 0).unwrap(), PollInput::Continue));
+    assert_ne!(fds[2].revents & libc::POLLIN, 0);
+    signal_stop(&stop).unwrap();
+    assert!(matches!(poll_input(&mut fds, 0).unwrap(), PollInput::Stop), "shutdown beats queued input");
+}
+
+#[test]
+fn input_stop_wakes_indefinite_poll_with_no_events() {
+    let stop = Arc::new(stop_event().unwrap());
+    let reader_stop = Arc::clone(&stop);
+    let (started, start) = std::sync::mpsc::channel();
+    let (finished, done) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut fds = [libc::pollfd { fd: reader_stop.as_raw_fd(), events: libc::POLLIN, revents: 0 }];
+        started.send(()).unwrap();
+        finished.send(matches!(poll_input(&mut fds, -1).unwrap(), PollInput::Stop)).unwrap();
+    });
+    start.recv().unwrap();
+    signal_stop(&stop).unwrap();
+    assert!(done.recv_timeout(std::time::Duration::from_secs(2)).unwrap());
+    reader.join().unwrap();
+}

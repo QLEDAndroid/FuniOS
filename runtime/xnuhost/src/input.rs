@@ -26,7 +26,7 @@
 //! ...): the frames and their spacing (the touch IC's report rate), how long after the scan the reader got each frame,
 //! and, for a touch on a still screen, how long until the guest showed its next frame ([`frame_shown`], called from
 //! the display).
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicI64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use xh_core::logi;
@@ -75,6 +75,8 @@ impl<T: EventSink + ?Sized> EventSink for std::sync::Arc<T> {
 
 /// The multitouch slots a reader keeps.
 pub const SLOTS: usize = 16;
+const KEY_WAKEUP: u16 = 143; // Linux input-event-codes.h
+const WAKE_REPEAT_NS: i64 = 800_000_000;
 const SIDE_KEYS: [u16; 3] = [KEY_VOLUMEDOWN, KEY_VOLUMEUP, KEY_POWER];
 
 /// An event as read, its time on CLOCK_MONOTONIC.
@@ -136,6 +138,8 @@ pub struct Source<S> {
     pub sink: S,
     pub name: String,
     pub touch: bool,
+    wake_gesture: bool,
+    last_wake_ns: Option<i64>,
     /// after SYN_DROPPED, until the next SYN_REPORT
     pub dropping: bool,
     pub fd: Option<std::os::fd::OwnedFd>,
@@ -215,6 +219,11 @@ pub fn accept_touch(name: Option<&str>, direct: bool, have_touch: bool, native_p
     direct && !have_touch && (!native_present || matches!(name, Some("sec_touchscreen" | "vivo_ts")))
 }
 
+/// Do not reinterpret ordinary touches or events from a peripheral as a screen wake.
+fn native_wake_source(policy: bool, touch: bool, exclusive: bool, read_keys: bool, name: &str, keys: &[u8]) -> bool {
+    policy && touch && exclusive && read_keys && name == "sec_touchscreen" && evdev::bit(keys, KEY_WAKEUP as usize)
+}
+
 /// The exclusive grab (a bench+SHM preview, session-mode=takeover) admits only the native sec_touchscreen: it never
 /// falls back to a wearable or a secondary pointer.
 pub fn exclusive_touch_allowed(name: Option<&str>, direct: bool, have_touch: bool) -> bool {
@@ -253,6 +262,8 @@ impl<S: EventSink> Source<S> {
             sink,
             name: clip(name, 23), // C's char name[24]
             touch,
+            wake_gesture: false,
+            last_wake_ns: None,
             dropping: false,
             fd: None,
             read_state: None,
@@ -340,6 +351,7 @@ impl<S: EventSink> Source<S> {
         }
         crate::frame_path::touch(scan_ns.max(0) as u64 / 1000); // the frame line's touch -> next flush
         crate::gpu3d_kgsl::touch_activity(self.timing.frames == 0);
+        crate::task::trim_touch_activity();
         let read = if now_ns > scan_ns { now_ns - scan_ns } else { 0 };
         let merged_now = self.sink.merged();
         if self.timing.frames == 0 {
@@ -450,6 +462,10 @@ impl<S: EventSink> Source<S> {
 
     /// Events read at `now_ns` (CLOCK_MONOTONIC) = `now_counter` (CNTVCT, `hz` ticks a second), to the guest.
     pub fn feed(&mut self, events: &[Event], now_ns: i64, now_counter: u64, hz: u64) {
+        self.feed_with_display(events, now_ns, now_counter, hz, onebridges::brightness::display_on());
+    }
+
+    fn feed_with_display(&mut self, events: &[Event], now_ns: i64, now_counter: u64, hz: u64, display_on: bool) {
         for v in events {
             if self.dropping {
                 if v.kind == EV_SYN && v.code == SYN_REPORT {
@@ -465,6 +481,23 @@ impl<S: EventSink> Source<S> {
                     _ => {}
                 },
                 EV_KEY => {
+                    if v.code == KEY_WAKEUP {
+                        // The controller detects the gesture in low-power mode. Forward a press only
+                        // while the guest is dark; this asks it to wake, not to unlock.
+                        if self.wake_gesture
+                            && !display_on
+                            && v.value == 1
+                            && self.last_wake_ns.is_none_or(|last| now_ns.saturating_sub(last) >= WAKE_REPEAT_NS)
+                        {
+                            self.last_wake_ns = Some(now_ns);
+                            for value in [1, 0] {
+                                self.send(EV_KEY, KEY_POWER, value);
+                                self.sink.event(EV_SYN, SYN_REPORT, 0);
+                            }
+                            logi!("input: native touchscreen wake gesture sent to the guest");
+                        }
+                        continue;
+                    }
                     // Drop Linux power-key autorepeat (value == 2) rather than forwarding synthetic repeats to iOS.
                     if v.code == KEY_POWER && v.value == 2 {
                         continue;
@@ -504,7 +537,9 @@ pub(crate) use xh_core::evdev;
 // ---- the reader ------------------------------------------------------------------------------------------------------
 use crate::pen;
 use crate::virtio_input::{self, InputDev};
-use std::os::fd::AsRawFd;
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::sync::Arc;
 
 /// What input.rs and input_script.rs get of the pen: the guest's pen device, the host's (its descriptor, or None for
 /// the script's), the turn.
@@ -559,7 +594,7 @@ fn grabbed_line(read_keys: bool) -> String {
 }
 
 struct Reader {
-    running: std::sync::Arc<AtomicBool>,
+    stop: Arc<OwnedFd>,
     thread: std::thread::JoinHandle<()>,
 }
 static READER: Mutex<Option<Reader>> = Mutex::new(None);
@@ -611,15 +646,66 @@ fn read_state(s: &Source<InputDev>) -> Option<State> {
     Some(st)
 }
 
-fn reader_main(mut devices: Devices, running: std::sync::Arc<AtomicBool>) {
+fn stop_event() -> io::Result<OwnedFd> {
+    // SAFETY: creates a new eventfd with an initial counter of zero.
+    let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+    if fd == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the nonnegative descriptor was just created and is ours.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn signal_stop(stop: &OwnedFd) -> io::Result<()> {
+    let one = 1u64.to_ne_bytes();
+    loop {
+        // SAFETY: the eventfd remains open and the write reads the eight bytes of `one`.
+        if unsafe { libc::write(stop.as_raw_fd(), one.as_ptr().cast(), one.len()) } == one.len() as isize {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        match err.kind() {
+            io::ErrorKind::Interrupted => continue,
+            io::ErrorKind::WouldBlock => return Ok(()), // already signalled
+            _ => return Err(err),
+        }
+    }
+}
+
+enum PollInput {
+    Stop,
+    Continue,
+}
+
+/// The first poll slot is the shutdown eventfd; all later slots keep their original device indices.
+fn poll_input(fds: &mut [libc::pollfd], timeout: i32) -> io::Result<PollInput> {
+    // SAFETY: polls the live slice of pollfds.
+    let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
+    if ready < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if fds[0].revents != 0 {
+        return Ok(PollInput::Stop);
+    }
+    for p in &mut fds[1..] {
+        if p.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+            logi!("input: event descriptor {} disconnected; no longer watched in this session", p.fd);
+            // Ignore permanently failed evdev files even when poll reports POLLIN with the error. Keep the owned
+            // descriptor until Devices drops, so releasing an exclusive grab can never use a recycled fd.
+            p.fd = -1;
+            p.revents = 0;
+        }
+    }
+    Ok(PollInput::Continue)
+}
+
+fn reader_main(mut devices: Devices, stop: Arc<OwnedFd>) {
     // Slightly favor the touchscreen/side-key reader under normal CFS (never realtime: AGENTS.md) so saturated vCPUs
     // and DRM copy threads do not delay evdev reads by 5-10 ms (Batch 12: read max 10,062 us).
     // SAFETY: gettid and setpriority of this thread only.
     unsafe { libc::setpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t, -5) };
-    let mut fds: Vec<libc::pollfd> = devices
-        .sources
-        .iter()
-        .map(|s| s.fd.as_ref().map_or(-1, |f| f.as_raw_fd()))
+    let mut fds: Vec<libc::pollfd> = std::iter::once(stop.as_raw_fd())
+        .chain(devices.sources.iter().map(|s| s.fd.as_ref().map_or(-1, |f| f.as_raw_fd())))
         .chain(devices.pen.as_ref().map(|p| p.device.fd.as_ref().map_or(-1, |f| f.as_raw_fd())))
         .map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 })
         .collect();
@@ -627,22 +713,26 @@ fn reader_main(mut devices: Devices, running: std::sync::Arc<AtomicBool>) {
     let mut raw = [evdev::InputEvent::default(); 64];
     let mut batch = [Event::default(); 64];
     let hz = crate::cpu::guest_timebase_hz(crate::hostcalls::info().timebase_hz);
-    while running.load(Ordering::Acquire) {
+    loop {
         // A pen frame held by the coalescing (pen.rs) is sent when its time comes, even if the pen sends nothing more.
-        let mut timeout = 500;
+        let mut timeout = -1;
         if let Some(due) = devices.pen.as_ref().map(|p| p.due()).filter(|&d| d != 0) {
             let left = due - monotonic_ns();
             timeout = if left <= 0 { 0 } else { ((left + 999_999) / 1_000_000) as i32 };
         }
-        // SAFETY: polls our array of pollfds.
-        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
+        match poll_input(&mut fds, timeout) {
+            Ok(PollInput::Stop) => break,
+            Ok(PollInput::Continue) => {}
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                xh_core::loge!("input: poll failed: {err}; reader stopped");
+                break;
+            }
+        }
         if let Some(p) = devices.pen.as_mut() {
             p.tick(monotonic_ns());
         }
-        if ready <= 0 {
-            continue;
-        }
-        for (i, p) in fds.iter().enumerate() {
+        for (i, p) in fds[1..].iter().enumerate() {
             if p.revents & libc::POLLIN == 0 {
                 continue;
             }
@@ -676,6 +766,7 @@ pub fn start(
     height: u32,
     touch_exclusive: bool,
     read_keys: bool,
+    wake_gesture: bool,
 ) -> Result<(), Failed> {
     let mut devices = Devices { sources: Vec::new(), pen: None };
     let mut have_touch = false;
@@ -779,6 +870,10 @@ pub fn start(
             if keys { " keys" } else { "" }
         );
         let mut s = Source::new(dev.clone(), if touch { "touch" } else { &name }, touch);
+        s.wake_gesture = native_wake_source(wake_gesture, touch, touch_exclusive, read_keys, &name, &key);
+        if s.wake_gesture {
+            logi!("input: native touchscreen supports hardware wake (guest display off only)");
+        }
         s.fd = Some(fd);
         s.read_state = Some(read_state);
         devices.sources.push(s);
@@ -800,13 +895,16 @@ pub fn start(
         logi!("input: no touchscreen or key device under /dev/input");
         return Ok(());
     }
-    let running = std::sync::Arc::new(AtomicBool::new(true));
-    let r = running.clone();
+    let stop = Arc::new(stop_event().map_err(|err| {
+        xh_core::loge!("input: could not create shutdown eventfd: {err}");
+        Failed
+    })?);
+    let reader_stop = Arc::clone(&stop);
     let thread = std::thread::Builder::new()
         .name("xh-input".into())
-        .spawn(move || reader_main(devices, r))
+        .spawn(move || reader_main(devices, reader_stop))
         .map_err(|_| Failed)?;
-    *READER.lock().unwrap_or_else(|e| e.into_inner()) = Some(Reader { running, thread });
+    *READER.lock().unwrap_or_else(|e| e.into_inner()) = Some(Reader { stop, thread });
     Ok(())
 }
 
@@ -817,7 +915,9 @@ pub fn stop() {
         // Before the join: a reader that does not come back (blocked in a guest device's lock, docs/booter.md 2.9c)
         // must not keep the touchscreen from One UI until the stop path's limit. It still holds the descriptor.
         release_exclusive();
-        r.running.store(false, Ordering::Release);
+        if let Err(err) = signal_stop(&r.stop) {
+            xh_core::loge!("input: could not signal shutdown: {err}");
+        }
         let _ = r.thread.join();
     }
 }

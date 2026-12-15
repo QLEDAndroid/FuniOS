@@ -121,7 +121,18 @@ sync_bounded() {
     sb=$!; sn=0
     while [ $sn -lt 25 ] && [ -d "$P/$sb" ]; do sleep 0.2; sn=$((sn + 1)); done
 }
+# Unlinks any copied host Wi-Fi credential files staged for ikernel's net_uplink so saved
+# credentials never persist on disk across returns, early exits, or failsafe reboots.
+scrub_ikernel_wifi_creds() {
+    rm -f "$S/data/ikernel-scratch/WifiConfigStore.xml" \
+          "$S/data/ikernel-scratch/WifiConfigStore-legacy.xml" \
+          "$S/data/ikernel-scratch/wpa_supplicant.conf" \
+          "$S/data/ikernel-scratch/host-wifi-snapshot" 2>/dev/null
+    return 0
+}
 do_reboot() { # <reason word>
+    # Never leave copied Wi-Fi credentials on disk across a reboot.
+    scrub_ikernel_wifi_creds
     # Nothing of the session's on the screen while the phone restarts.
     bootui_end
     sync_bounded
@@ -244,19 +255,72 @@ usb_name() { case "$1" in ''|.|..|*/*|*[!A-Za-z0-9._:-]*) echo "" ;; *) echo "$1
 usb_now() {
     _uc=$(usb_name "$(getprop sys.usb.controller)")
     _us=""; [ -z "$_uc" ] || _us=$(usb_read "$T/sys/class/udc/$_uc/state")
-    echo "state $(getprop sys.usb.state), config $(getprop sys.usb.config), UDC ${_uc:-?} ${_us:-?}; bound '$(usb_read "$UDC_FILE")', adbd $(getprop init.svc.adbd), ffs.ready $(getprop sys.usb.ffs.ready), cable $(usb_read "$T/sys/class/power_supply/usb/online")"
+    _uo=$(usb_read "$T/sys/class/power_supply/usb/online")
+    _ao=""
+    case "$_uo" in ''|0|*[!0-9]*)
+        _ao=$(usb_read "$T/sys/class/power_supply/ac/online")
+        case "$_ao" in ''|0|*[!0-9]*) _ao="" ;; *) _ao=" (ac $_ao)" ;; esac ;;
+    esac
+    echo "state $(getprop sys.usb.state), config $(getprop sys.usb.config), UDC ${_uc:-?} ${_us:-?}; bound '$(usb_read "$UDC_FILE")', adbd $(getprop init.svc.adbd), ffs.ready $(getprop sys.usb.ffs.ready), cable ${_uo}${_ao}"
+}
+usb_cable_online() {
+    _u=$(usb_read "$T/sys/class/power_supply/usb/online")
+    case "$_u" in ''|0|*[!0-9]*) ;; *) echo 1; return 0 ;; esac
+    _a=$(usb_read "$T/sys/class/power_supply/ac/online")
+    case "$_a" in ''|0|*[!0-9]*) ;; *) echo 1; return 0 ;; esac
+    echo 0
+}
+# Crash recovery. The private FunctionFS mount dies with xnuhost's namespace,
+# but its configfs link and IDs belong to the global composite gadget.
+usb_mux_restore() {
+    _g="$T/config/usb_gadget/g1"
+    _link="$_g/configs/b.1/oneios_mux"
+    _fn="$_g/functions/ffs.oneios"
+    [ -d "$_fn" ] || [ -f "$S/session/usb-mux/changed" ] || return 0
+    _vid=$(sed -n 's/^mux_vid=//p' "$U" | head -n 1)
+    _pid=$(sed -n 's/^mux_pid=//p' "$U" | head -n 1)
+    case "$_vid$_pid" in
+        0x[[:xdigit:]][[:xdigit:]][[:xdigit:]][[:xdigit:]]0x[[:xdigit:]][[:xdigit:]][[:xdigit:]][[:xdigit:]]) ;;
+        *) return 0 ;;
+    esac
+    if [ -L "$_link" ]; then
+        case "$(readlink "$_link")" in */functions/ffs.oneios) ;; *) return 0 ;; esac
+    fi
+    if [ -L "$_link" ] || [ -f "$S/session/usb-mux/changed" ]; then
+        _bound=$(usb_read "$UDC_FILE")
+        _ctrl=$(usb_name "$(sed -n 's/^controller=//p' "$U" | head -n 1)")
+        case "$_bound" in
+            ''|none) ;;
+            "$_ctrl") echo "" > "$UDC_FILE" || { say "usb-mux: unbind failed"; return 0; } ;;
+            *) say "usb-mux: controller changed, left alone"; return 0 ;;
+        esac
+        if rm -f "$_link" && echo "$_vid" > "$_g/idVendor" && echo "$_pid" > "$_g/idProduct"; then
+            say "usb-mux: Android gadget IDs and links restored"
+        else
+            say "usb-mux: gadget restore incomplete"
+        fi
+        if [ -n "$_ctrl" ] && [ "$_bound" = "$_ctrl" ] && [ "$(getprop sys.usb.ffs.ready)" = 1 ]; then
+            echo "$_ctrl" > "$UDC_FILE" || say "usb-mux: rebind deferred to USB restore"
+        fi
+    fi
+    [ ! -d "$_fn" ] || rmdir "$_fn" || say "usb-mux: function still busy"
 }
 usb_restore() {
     U="$BASE/usb"
     [ -f "$U" ] || { say "usb: no record of the switch ($U): left as it is ($(usb_now))"; return 0; }
+    usb_mux_restore
+    if [ "$(sed -n 's/^adb=//p' "$U" | head -n 1)" != 1 ]; then
+        say "usb: USB debugging was not enabled at the switch: nothing put back"
+        return 0
+    fi
     ucfg=$(sed -n 's/^config=//p' "$U" | head -n 1)
     uctl=$(usb_name "$(sed -n 's/^controller=//p' "$U" | head -n 1)")
     ubound=$(sed -n 's/^udc=//p' "$U" | head -n 1)
     uadbd=$(sed -n 's/^adbd=//p' "$U" | head -n 1)
     say "usb: before the restore: $(usb_now)"
-    # Only with the repairs on (the switch recorded repair=1: $S/usb-repair); off, by default, logged only.
-    if [ "$(sed -n 's/^repair=//p' "$U" | head -n 1)" != 1 ]; then
-        say "usb: repairs are off (no $S/usb-repair at the switch): nothing put back; One UI's were config '$ucfg', adbd '$uadbd', UDC '$ubound'"
+    # Repairs are on by default (opt out with $S/usb-repair.off or ONEIOS_USB_REPAIR=0, recorded as repair=0).
+    if [ "$(sed -n 's/^repair=//p' "$U" | head -n 1)" = 0 ] || [ -e "$S/usb-repair.off" ] || [ "${ONEIOS_USB_REPAIR:-}" = 0 ]; then
+        say "usb: repairs are off ($S/usb-repair.off or ONEIOS_USB_REPAIR=0): nothing put back; One UI's were config '$ucfg', adbd '$uadbd', UDC '$ubound'"
         return 0
     fi
     cur=$(getprop sys.usb.config)
@@ -271,7 +335,8 @@ usb_restore() {
         setprop ctl.start adbd
         say "usb: adbd was '$ua': ctl.start adbd"
     fi
-    if [ -n "$uctl" ] && [ "$ubound" = "$uctl" ]; then
+    if [ -n "$uctl" ] && [ "$ubound" = "$uctl" ] &&
+        { [ "$(getprop sys.usb.configfs)" != 1 ] || [ "$(getprop sys.usb.ffs.ready)" = 1 ]; }; then
         b=$(usb_read "$UDC_FILE")
         if [ -z "$b" ] || [ "$b" = none ]; then
             if echo "$uctl" 2>/dev/null > "$UDC_FILE"; then say "usb: UDC $uctl written back"
@@ -315,29 +380,93 @@ usb_look() {
 # ffs.ready 0), then the config again (init: adbd started, the gadget bound),
 # and that works (the owner's 08:06:38 toggle, in the phone's kernel log).
 # The step-4 restore above runs before the zygote, so the framework's own
-# start comes after it; this runs after that start. Only One UI's own values
-# (its USB config as the framework left it, and none, which a config change
-# on this phone goes through); never while unplugged; logged only, never a
-# reason for the failsafe.
+# start comes after it; this runs after that start, both plugged and unplugged
+# (system_server's restart unlinks and relinks ffs.adb under the old adbd even
+# while unplugged, so skipping unplugged leaves adbd wedged for the next plug-in).
+# Only One UI's own values (its USB config as the framework left it, or saved
+# in control/base/usb when UsbDeviceManager dropped adb during restart, and
+# none, which a config change on this phone goes through); logged only, never
+# a reason for the failsafe.
 usb_has_adb() { case ",$1," in *,adb,*) return 0 ;; esac; return 1; }
 usb_rearm() {
+    U="$BASE/usb"
+    if { [ -f "$U" ] && [ "$(sed -n 's/^repair=//p' "$U" | head -n 1)" = 0 ]; } || [ -e "$S/usb-repair.off" ] || [ "${ONEIOS_USB_REPAIR:-}" = 0 ]; then
+        say "usb: re-arm: repairs are off ($S/usb-repair.off or ONEIOS_USB_REPAIR=0): nothing done"
+        return 0
+    fi
+    # Wait briefly for UsbService to register in servicemanager (sys.boot_completed
+    # stays 1 across an in-place return, so checking it alone returns immediately).
+    if [ -z "$T" ] || [ -x "$T/bin/service" ]; then
+        if command -v service >/dev/null 2>&1; then
+            wait_found usb 5 || true
+        fi
+    fi
     cur=$(getprop sys.usb.config)
-    usb_has_adb "$cur" || { say "usb: re-arm: adb is not in One UI's USB config now ('$cur'): nothing done"; return 0; }
-    cable=$(usb_read "$T/sys/class/power_supply/usb/online")
-    [ "$cable" = 1 ] || { say "usb: re-arm: the cable is '${cable:-unreadable}': not re-armed unplugged ($(usb_now))"; return 0; }
+    # The setting takes precedence over a stale gadget config. Bound the Binder call so
+    # USB recovery cannot stall the return if SettingsProvider stops answering.
+    adb_enabled=""
+    if { [ -z "$T" ] || [ -x "$T/bin/settings" ]; } && command -v settings >/dev/null 2>&1; then
+        adb_enabled=$(timeout 3 settings get global adb_enabled 2>/dev/null) || adb_enabled=""
+    fi
+    if [ "$adb_enabled" = 0 ]; then
+        say "usb: re-arm: One UI has USB debugging disabled: nothing done"
+        return 0
+    fi
+    want=""
+    if usb_has_adb "$cur"; then
+        want=$cur
+    else
+        # A saved config is only a template. Restoring adb requires confirmation from One UI.
+        if [ "$adb_enabled" != 1 ]; then
+            say "usb: re-arm: One UI's current USB config ('$cur') has no adb and USB debugging is unconfirmed: nothing done"
+            return 0
+        fi
+        # Wait up to 5 s for UsbDeviceManager to finish its sec_charging -> sec_charging,adb transition.
+        n=0
+        while [ $n -lt 25 ]; do
+            cur=$(getprop sys.usb.config)
+            usb_has_adb "$cur" && { want=$cur; break; }
+            sleep 0.2; n=$((n + 1))
+        done
+        if [ -z "$want" ]; then
+            if [ -f "$U" ]; then
+                _bc=$(sed -n 's/^config=//p' "$U" | head -n 1)
+                usb_has_adb "$_bc" && want=$_bc
+                [ -n "$want" ] || { _bp=$(sed -n 's/^persist=//p' "$U" | head -n 1); usb_has_adb "$_bp" && want=$_bp; }
+            fi
+            [ -n "$want" ] || { _lp=$(getprop persist.sys.usb.config); usb_has_adb "$_lp" && want=$_lp; }
+            [ -n "$want" ] || want=adb
+            say "usb: re-arm: sys.usb.config is '$cur' (no adb), falling back to One UI's '$want'"
+        fi
+    fi
+    cable=$(usb_cable_online)
     say "usb: before the re-arm: $(usb_now); $(usb_look)"
-    # The framework sets the gadget up again at boot completed: after that, never before it.
-    n=0
-    while [ $n -lt 50 ] && [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 0.2; n=$((n + 1)); done
-    bc=$(getprop sys.boot_completed); [ "$bc" != 1 ] || bc=yes
-    [ "$bc" = yes ] || bc="no ('${bc:-empty}')"
-    say "usb: re-arm (boot completed $bc): sys.usb.config none, then $cur, as a USB-debugging toggle does: init stops adbd and binds the gadget again"
+    old_pid=$(getprop init.svc_debug_pid.adbd)
+    say "usb: re-arm (cable $([ "$cable" = 1 ] && echo in || echo out), adbd pid ${old_pid:-?}): sys.usb.config none, then $want, as a USB-debugging toggle does: init stops adbd and binds the gadget again"
     setprop sys.usb.config none
     n=0
-    while [ $n -lt 15 ] && [ "$(getprop sys.usb.state)" != none ]; do sleep 0.2; n=$((n + 1)); done
-    setprop sys.usb.config "$cur"
+    while [ $n -lt 15 ] && { [ "$(getprop sys.usb.state)" != none ] || [ "$(getprop init.svc.adbd)" = running ]; }; do sleep 0.2; n=$((n + 1)); done
+    if [ "$(getprop init.svc.adbd)" = running ]; then
+        setprop ctl.stop adbd
+        n=0
+        while [ $n -lt 10 ] && [ "$(getprop init.svc.adbd)" = running ]; do sleep 0.2; n=$((n + 1)); done
+    fi
+    setprop sys.usb.config "$want"
     n=0
-    while [ $n -lt 30 ] && { [ "$(getprop sys.usb.state)" != "$cur" ] || [ "$(getprop sys.usb.ffs.ready)" != 1 ]; }; do sleep 0.2; n=$((n + 1)); done
+    while [ $n -lt 30 ] && { [ "$(getprop sys.usb.state)" != "$want" ] || [ "$(getprop sys.usb.ffs.ready)" != 1 ] || [ "$(getprop init.svc.adbd)" != running ]; }; do sleep 0.2; n=$((n + 1)); done
+    if [ "$(getprop init.svc.adbd)" != running ]; then
+        setprop ctl.start adbd
+        n=0
+        while [ $n -lt 15 ] && { [ "$(getprop init.svc.adbd)" != running ] || [ "$(getprop sys.usb.ffs.ready)" != 1 ]; }; do sleep 0.2; n=$((n + 1)); done
+    fi
+    uctl=$(usb_name "$(getprop sys.usb.controller)")
+    if [ -n "$uctl" ] && [ "$(getprop sys.usb.ffs.ready)" = 1 ]; then
+        b=$(usb_read "$UDC_FILE")
+        if [ -z "$b" ] || [ "$b" = none ]; then
+            if echo "$uctl" 2>/dev/null > "$UDC_FILE"; then say "usb: re-arm: UDC $uctl written"
+            else say "usb: re-arm: UDC $uctl could not be written (logged only)"; fi
+        fi
+    fi
     say "usb: after the re-arm: $(usb_now); $(usb_look)"
     return 0
 }
@@ -653,6 +782,13 @@ if [ -n "$left" ]; then
         pass=$((pass + 1))
     done
 fi
+# Always delete any copied host Wi-Fi credentials (even if xnuhost exited early or was SIGKILL'd)
+# and clean up any leftover ikernel policy-routing rule/table (table 208, pref 16015).
+scrub_ikernel_wifi_creds
+if [ -z "$T" ] && [ "$(cat "$BASE/engine" 2>/dev/null)" = ikernel ] && command -v ip >/dev/null 2>&1; then
+    ip -4 rule del from all lookup 208 pref 16015 2>/dev/null || true
+    ip -4 route flush table 208 2>/dev/null || true
+fi
 
 # The display helper (OneiOS's runtime/display; oneios_switch.sh starts it on
 # One UI's side and puts it in the session's cgroup, so it is usually gone by
@@ -684,11 +820,16 @@ while read -r bl lv; do
     if echo "$lv" > "$T$bl" 2>/dev/null; then say "backlight: $bl back to $lv"; else say "backlight: $bl could not be written back (logged only)"; fi
 done < "$CTL/base/backlight" 2>/dev/null
 
-# Best-effort flashlight/torch-off sweep: xnuhost and oneios-camera are gone by
-# here. If AIDL setTorchMode(off) failed or the helper was SIGKILLed while the
-# torch was on, zero any non-zero LED/switch/flash sysfs node so One UI never
-# comes back with the flashlight stuck on. Logged only; never stops the return.
+# Flashlight/torch: xnuhost and oneios-camera are gone by here. What lights a flash LED is its switch node
+# (led:switch_N on a Qualcomm flash driver) or rear_flash; led:torch_N/brightness only holds the torch current One UI's
+# camera HAL set (10 with the torch off on an SM-S938B). Until 2026-12-08 every non-zero node was zeroed, and a zeroed
+# torch_N left One UI's flashlight dead until a restart (issue #121, v0.1.65). Now: a node the switch saved
+# (control/base/torch) goes back to One UI's value; a switch node or rear_flash with no saved value is zeroed when lit;
+# a torch_N with no saved value is zeroed only where the phone has no switch node (there it lights the LED itself).
+# Logged only; never stops the return.
 torch_off() {
+    has_switch=0
+    for sw in "$T"/sys/class/leds/led:switch_*/brightness; do [ -f "$sw" ] && has_switch=1; done
     for tn in "$T"/sys/class/leds/led:torch_*/brightness \
               "$T"/sys/class/leds/torch-light*/brightness \
               "$T"/sys/class/leds/led:switch_*/brightness \
@@ -696,11 +837,21 @@ torch_off() {
         [ -f "$tn" ] || continue
         tv=$(cat "$tn" 2>/dev/null)
         case "$tv" in ''|*[!0-9]*) continue ;; esac
-        [ "$tv" -gt 0 ] 2>/dev/null || continue
-        if echo 0 > "$tn" 2>/dev/null; then
-            say "torch: ${tn#"$T"} $tv -> 0"
+        base=$(awk -v p="${tn#"$T"}" '$1 == p { print $2; exit }' "$CTL/base/torch" 2>/dev/null)
+        case "$base" in ''|*[!0-9]*) base="" ;; esac
+        if [ -n "$base" ]; then
+            want=$base
         else
-            say "torch: ${tn#"$T"} could not be zeroed (was $tv; logged only)"
+            case "$tn" in
+                */led:torch_*|*/torch-light*) [ "$has_switch" = 0 ] || continue ;;
+            esac
+            want=0
+        fi
+        [ "$tv" != "$want" ] || continue
+        if echo "$want" > "$tn" 2>/dev/null; then
+            say "torch: ${tn#"$T"} $tv -> $want$( [ -n "$base" ] && echo " (One UI's value)")"
+        else
+            say "torch: ${tn#"$T"} could not be written (was $tv, wanted $want; logged only)"
         fi
     done
     return 0

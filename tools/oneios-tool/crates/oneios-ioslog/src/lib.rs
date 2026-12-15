@@ -8,11 +8,13 @@
 //! checks and the health counts (`health.rs`). Everything that decodes a log file is the library's.
 
 mod checks;
+mod dyld;
 pub mod haptics;
 pub mod health;
 pub mod keyboard;
 #[cfg(test)]
 mod lib_tests;
+mod personas;
 mod source;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -114,7 +116,13 @@ pub struct How {
 impl Default for How {
     /// What a command line without these options gives.
     fn default() -> How {
-        How { volume: None, block0: false, checkpoint: None, apfs: oneios_image::apfs::fuse::Backend::Auto, verbose: false }
+        How {
+            volume: None,
+            block0: false,
+            checkpoint: None,
+            apfs: oneios_image::apfs::fuse::Backend::Auto,
+            verbose: false,
+        }
     }
 }
 
@@ -132,6 +140,9 @@ pub enum Format {
 pub struct Show {
     #[command(flatten)]
     from: From,
+    /// Fill a missing uuidtext/dsc from a matching local dyld_shared_cache_arm64e and its siblings
+    #[arg(long, value_name = "MAIN")]
+    dyld_cache: Option<PathBuf>,
     /// The file to write (default: standard output). An existing file is replaced.
     #[arg(short, long)]
     output: Option<PathBuf>,
@@ -200,7 +211,9 @@ pub fn main(command: Command) -> i32 {
         Ok(()) => 0,
         Err(e) => {
             // a reader that closed the pipe (| head) is not a failure
-            if e.chain().any(|c| c.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == std::io::ErrorKind::BrokenPipe)) {
+            if e.chain().any(|c| {
+                c.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == std::io::ErrorKind::BrokenPipe)
+            }) {
                 return 0;
             }
             eprintln!("ioslog: {e:#}");
@@ -215,7 +228,11 @@ fn open(from: &From) -> Result<Source> {
 
 pub(crate) fn open_source(what: &str, how: &How) -> Result<Source> {
     if how.verbose {
-        let _ = tracing_subscriber::fmt().with_writer(std::io::stderr).with_max_level(tracing::Level::WARN).without_time().try_init();
+        let _ = tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .with_max_level(tracing::Level::WARN)
+            .without_time()
+            .try_init();
     }
     let pick = match how.checkpoint {
         Some(xid) => Pick::Xid(xid),
@@ -260,7 +277,11 @@ impl Clock {
             .iter()
             .filter_map(|(uuid, boot)| {
                 let (numerator, denominator) = (boot.timebase_numerator, boot.timebase_denominator);
-                if numerator == 0 || denominator == 0 || (numerator, denominator) == (125, 3) || numerator <= denominator {
+                if numerator == 0
+                    || denominator == 0
+                    || (numerator, denominator) == (125, 3)
+                    || numerator <= denominator
+                {
                     return None;
                 }
                 let mut walls: Vec<i64> = boot.records.iter().map(|r| r.walltime).collect();
@@ -317,7 +338,8 @@ pub(crate) struct Boot {
 /// The boots that have entries, in the order of their start (boots without a time record first, by their
 /// first entry).
 pub(crate) fn boots(source: &Source) -> Result<Vec<Boot>> {
-    let starts: HashMap<Uuid, i64> = load_timesync_data(source)?.into_iter().map(|(uuid, boot)| (uuid, boot.boot_time)).collect();
+    let starts: HashMap<Uuid, i64> =
+        load_timesync_data(source)?.into_iter().map(|(uuid, boot)| (uuid, boot.boot_time)).collect();
     let mut found: HashMap<Uuid, Boot> = HashMap::new();
     visit(source, false, |entry| {
         let boot = found.entry(entry.boot_uuid).or_insert_with(|| Boot {
@@ -376,7 +398,10 @@ fn cmd_boots(from: From) -> Result<()> {
         source.tracev3.len(),
         source.timesync.len()
     );
-    println!("{:<32}  {:<27}  {:<27}  {:<27}  {:>9}", "boot", "start (logd's record)", "first entry", "last entry", "entries");
+    println!(
+        "{:<32}  {:<27}  {:<27}  {:<27}  {:>9}",
+        "boot", "start (logd's record)", "first entry", "last entry", "entries"
+    );
     for boot in boots(&source)? {
         let start = boot.start.map(|t| time_text(t as f64));
         println!(
@@ -683,7 +708,10 @@ impl<'a> Sink<'a> {
 }
 
 fn cmd_show(show: Show) -> Result<()> {
-    let source = open(&show.from)?;
+    let mut source = open(&show.from)?;
+    if let Some(path) = &show.dyld_cache {
+        source.attach_dyld(path)?;
+    }
     let filter = Filter {
         boot: match &show.boot {
             Some(what) => pick_boot(&source, what)?,
@@ -699,7 +727,10 @@ fn cmd_show(show: Show) -> Result<()> {
         grep: show.grep.as_deref().map(Regex::new).transpose().context("--grep")?,
     };
     let out: Box<dyn Write> = match &show.output {
-        Some(path) => Box::new(std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(path).with_context(|| path.display().to_string())?)),
+        Some(path) => Box::new(std::io::BufWriter::with_capacity(
+            1 << 20,
+            std::fs::File::create(path).with_context(|| path.display().to_string())?,
+        )),
         None => Box::new(std::io::BufWriter::with_capacity(1 << 16, std::io::stdout().lock())),
     };
     let (mut sink, mut deferred_out) = if show.sort {

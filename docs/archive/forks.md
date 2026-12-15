@@ -1,4 +1,4 @@
-# Devices and forks (2026-12-07)
+# Devices and forks (2026-12-08)
 
 One project, many phones. This file maps every known OneiOS device fork: what runs where,
 what already flowed back into `main`, and what is still fork-only. Status as of 2026-12-07;
@@ -7,6 +7,17 @@ fork contents move fast and this file will go stale — the dates say when it wa
 Our own target stays the rooted Galaxy S24 Ultra (the owner's SM-S928B, SM8650; every SM-S928 model, the Canadian
 SM-S928W too, takes the same path: `docs/hardware.md` 7h, "The S24 Ultra's models"); everything below is
 judged by what it teaches `main` or what runs on more phones without breaking the S24 Ultra.
+
+## S25 Ultra / S26 Ultra fork review (2026-12-08, `port/s25u-s26u-fork-review`)
+
+Host-tested only, not booted; no S24 Ultra default changed. Details: [s25.md](s25.md) "Fork review of 2026-12-08",
+[s26.md](s26.md) "S26 Ultra row: hz=60 and One UI's CPU ceilings".
+
+| Repository | Head | What it adds since 2026-12-07 | This pass |
+|---|---|---|---|
+| [`emiliauh/OneiOS`](https://github.com/emiliauh/OneiOS) `feat/s25u-gaps-and-bridges` | `01b5b4ea` | `7eb03446` (cell, IPv6, `XHDB`, keystore passcode), `285f0cde` (clang-21 build), `df01af70` (SM-S938U Boot 1 fixes), `01b5b4ea` (hunk counts) | **Taken:** Android 17 array overload of `setDesiredDisplayModeSpecs` (`df01af70`). **Deferred:** `biomed`/`modelcatalogd` disables with `0125`'s `.` shorthand (kernel rebuild; the S25 Ultra's command line is ~1000/1023 bytes, now guarded by `host_rows_leave_boot_args_room`). **Not taken:** idle `uclamp` hold, lock-free map releases, `virtio_gpu` lock split (all phones: owner A/B), `TorchWorker`/`setCallback`, `corner-radius=19`, cell/`XHDB`/passcode, build fixes |
+| [`YMGPwcca/OneiOS`](https://github.com/YMGPwcca/OneiOS) `integration/sm8850-upstream` | `769c2d8d` | physical SM-S948B sessions of upstream's runtime (2026-12-07): guest ready, Metal, in-place return; 91.1 C CPU with stock ceilings | **Taken:** `galaxy-s26-ultra` row `hz=60`, `clocks-top=oneui`. **Not taken:** 80 % CPU ceiling (no key), 180 s deadline + thermal guard, `display.rs` KMS completion counting, `perf/sm8850-stable60` and `r7/candidate-readiness` (C-runtime and qualification tooling) |
+| `DriftCore647/OneiOS-S25-Ultra`, `denis0001-dev/OneiOS-S25-Ultra` | `30364869`, `2214cf14` | nothing new | already ported |
 
 ## Fork census & S25 Ultra backport pass (2026-12-07)
 
@@ -217,7 +228,7 @@ not listed. "New" means not in this file before today.
   sysfs/binderfs, the harness every new phone reuses.
 - **Native haptics impact path** (YMGPwcca, merged 2026-11-21 — guest→HAL delivery NOT physically
   verified upstream): discrete taps instead of chopped VIB segments, negotiated (`features=0` keeps old hosts working).
-- **Phone probe tooling** (`tools/probe/s25-probe.sh`): read-only fact-gatherer; the first step of any new port.
+- **S25 probe tooling** (`tools/probe/s25-probe.sh`): supplemental S25-family diagnostics; see the [current porting workflow](porting.md#1-record-the-exact-device-and-collect-a-baseline).
 - **Adreno 830 fence default** (denis S25 Ultra): `WAITTIMESTAMP_CTXTID` everywhere until the FENCE path is
   proven on SM8750 (`NCTX_NO_WAITTS` for A/B); plus the missing `virgl_fence_table_init` and a `--forward`
   patch-loop re-run. S24 behavior unchanged (FENCE path was already unused there by default... on non-A830
@@ -233,6 +244,8 @@ not listed. "New" means not in this file before today.
   All default-off or size-triggered; the 27 path is unchanged.
 
 ## How one tree supports many phones (the pattern)
+
+Start with the [device porting guide](porting.md) for the current workflow and validation checklist.
 
 - **Host device table** (2026-11-21, `host-device-detect`): xnuhost detects the host phone at start (`ro.product.model`, `ro.product.device`, `ro.board.platform`, `ro.soc.model`, `ro.soc.manufacturer`; soc0 and the device tree as fallbacks) and takes its defaults from one table, `runtime/bridges/hw/host_device.rs`: S24 Ultra (none, today's), S25 Ultra (`ONEIOS_THERMAL_SOC_TRIPS=1`, `ONEIOS_THERMAL_SOC_SAMPLES=3` since 2026-11-22), S25 (`panel-fallback=1080x2340@120`, `corner-radius=34`, built-in side keys, `hw-backend-thermal=treble` + fallback, and the same thermal rule), S26 Ultra (`ONEIOS_BRIGHT_MAX=2300`), S26 Snapdragon (`panel-fallback=1080x2340@120`, `ONEIOS_BRIGHT_MAX=2300`, SM8850 thermal rule), S26 Exynos (`gpu=2d`, `panel-fallback=1080x2340@120`), A56 (`gpu=auto` since 2026-11-24, `gpu=2d` before; `panel-fallback=1080x2340@120`). The command line and the image set win over it; `host-device=none` turns it off, `host-device=NAME` forces a row. A port adds a table row (existing options only) plus its record, instead of a fork. `docs/hardware.md` 7h.
 - **Backends, not forks**: `runtime/bridges/hw` (`hw-backend=samsung|treble`, per-bridge overrides) plus the

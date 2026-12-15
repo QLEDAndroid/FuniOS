@@ -7,11 +7,11 @@
 //! ranger`'s `HTTPRanger` — each read issues a `Range` request, so only the
 //! bytes the SAP engine needs are downloaded.
 
+use anyhow::{bail, Context};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
-use anyhow::{bail, Context};
 
 const USER_AGENT: &str = crate::DEFAULT_USER_AGENT;
 /// How much of a ranged resource to pull per request (the payload's bzip2
@@ -22,11 +22,8 @@ const MAX_ATTEMPTS: usize = 3;
 fn root_store() -> rustls::RootCertStore {
     let mut root = rustls::RootCertStore::empty();
     for ta in webpki_roots::TLS_SERVER_ROOTS.0.iter() {
-        let anchor = rustls::OwnedTrustAnchor::from_subject_spki_name_constraints(
-            ta.subject,
-            ta.spki,
-            ta.name_constraints,
-        );
+        let anchor =
+            rustls::OwnedTrustAnchor::from_subject_spki_name_constraints(ta.subject, ta.spki, ta.name_constraints);
         root.add_server_trust_anchors(std::iter::once(anchor));
     }
     root
@@ -47,11 +44,67 @@ fn client_config() -> Arc<rustls::ClientConfig> {
     }))
 }
 
+// Only the native launchd job sets this home (oneios-sapd/src/native.rs).
+// Hosted XNU and host-side asset fetches must keep using the system resolver.
+#[cfg(any(target_os = "ios", test))]
+pub(crate) fn uses_ikernel_dns() -> bool {
+    cfg!(target_os = "ios")
+        && std::env::var_os("SAPD_HOME").as_deref()
+            == Some(std::ffi::OsStr::new("/private/var/oneios/native-sapd/sapd-home"))
+}
+
+#[cfg(target_os = "ios")]
+fn resolve4(host: &str, out: &mut [u8]) -> std::io::Result<usize> {
+    let mut len = out.len();
+    // SAFETY: iKernel reads exactly host.len() bytes (no NUL) and writes up to
+    // len bytes of packed IPv4 addresses. All buffers live through the call.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"net.idroid.resolve4".as_ptr(),
+            out.as_mut_ptr().cast(),
+            &mut len,
+            host.as_ptr().cast_mut().cast(),
+            host.len(),
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(len)
+}
+
+#[cfg(any(target_os = "ios", test))]
+fn ikernel_addrs(
+    host: &str,
+    port: u16,
+    lookup: impl FnOnce(&str, &mut [u8]) -> std::io::Result<usize>,
+) -> std::io::Result<Vec<SocketAddr>> {
+    if let Ok(ip) = host.parse() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    // The resolver reads the live DHCP configuration on each call. Preserve
+    // empty answers and errors so the next warm-up can retry after a change.
+    let mut buf = [0u8; 512];
+    let len = lookup(host, &mut buf)?;
+    if len > buf.len() || len % 4 != 0 {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid iKernel DNS reply"));
+    }
+    Ok(buf[..len].chunks_exact(4).map(|a| SocketAddr::from(([a[0], a[1], a[2], a[3]], port))).collect())
+}
+
+fn resolve(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+    #[cfg(target_os = "ios")]
+    if uses_ikernel_dns() {
+        return ikernel_addrs(host, port, resolve4);
+    }
+    Ok((host, port).to_socket_addrs()?.collect())
+}
+
 /// Connect to `host:port`, preferring IPv4 (the host's IPv6 is unreachable and
 /// a plain client has no happy-eyeballs fallback). A short per-address timeout
 /// keeps a dead family from stalling the whole request.
 fn connect(host: &str, port: u16) -> std::io::Result<TcpStream> {
-    let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
+    let addrs = resolve(host, port)?;
     if addrs.is_empty() {
         return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no address for host"));
     }
@@ -82,20 +135,14 @@ struct Response {
 
 impl Response {
     fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
+        self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
     }
 }
 
 /// One HTTPS request (HTTP/1.1, `Connection: close`); returns status + body.
 fn request(method: &str, url: &str, extra: &[(&str, &str)], body: &[u8]) -> crate::Result<Response> {
     let parsed = url::Url::parse(url).context("parse URL")?;
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| anyhow::anyhow!("{url}: no host"))?
-        .to_string();
+    let host = parsed.host_str().ok_or_else(|| anyhow::anyhow!("{url}: no host"))?.to_string();
     let port = parsed.port().unwrap_or(443);
     if parsed.scheme() != "https" {
         bail!("{url}: only https is supported");
@@ -103,22 +150,20 @@ fn request(method: &str, url: &str, extra: &[(&str, &str)], body: &[u8]) -> crat
     let path = if parsed.path().is_empty() { "/".to_string() } else { parsed.path().to_string() };
     let query = parsed.query().map(|q| format!("?{q}")).unwrap_or_default();
 
-    let server_name = rustls::ServerName::try_from(host.as_str())
-        .map_err(|_| anyhow::anyhow!("{url}: invalid server name"))?;
+    let server_name =
+        rustls::ServerName::try_from(host.as_str()).map_err(|_| anyhow::anyhow!("{url}: invalid server name"))?;
     let mut tcp = connect(&host, port)?;
-    let mut conn = rustls::ClientConnection::new(client_config(), server_name)
-        .map_err(|e| anyhow::anyhow!("TLS config: {e}"))?;
+    let mut conn =
+        rustls::ClientConnection::new(client_config(), server_name).map_err(|e| anyhow::anyhow!("TLS config: {e}"))?;
     let mut tls = rustls::Stream::new(&mut conn, &mut tcp);
 
-    let mut head = format!(
-        "{method} {path}{query} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {USER_AGENT}\r\nConnection: close\r\n"
-    );
+    let mut head =
+        format!("{method} {path}{query} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {USER_AGENT}\r\nConnection: close\r\n");
     for (k, v) in extra {
         head.push_str(&format!("{k}: {v}\r\n"));
     }
     head.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
-    tls.write_all(head.as_bytes())
-        .map_err(|e| anyhow::anyhow!("send request: {e}"))?;
+    tls.write_all(head.as_bytes()).map_err(|e| anyhow::anyhow!("send request: {e}"))?;
     if !body.is_empty() {
         tls.write_all(body).map_err(|e| anyhow::anyhow!("send body: {e}"))?;
     }
@@ -130,9 +175,7 @@ fn request(method: &str, url: &str, extra: &[(&str, &str)], body: &[u8]) -> crat
     let mut buf = [0u8; 16384];
     let mut header_end: Option<usize> = None;
     while header_end.is_none() {
-        let n = tls
-            .read(&mut buf)
-            .map_err(|e| anyhow::anyhow!("read response headers: {e}"))?;
+        let n = tls.read(&mut buf).map_err(|e| anyhow::anyhow!("read response headers: {e}"))?;
         if n == 0 {
             break;
         }
@@ -152,16 +195,11 @@ fn request(method: &str, url: &str, extra: &[(&str, &str)], body: &[u8]) -> crat
         .nth(1)
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| anyhow::anyhow!("{url}: bad status line {status_line:?}"))?;
-    let headers: Vec<(String, String)> = lines
-        .filter_map(|l| l.split_once(':').map(|(k, v)| (k.trim().to_string(), v.trim().to_string())))
-        .collect();
+    let headers: Vec<(String, String)> =
+        lines.filter_map(|l| l.split_once(':').map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))).collect();
     let mut resp = Response { status, headers, body: Vec::new() };
 
-    if resp
-        .header("transfer-encoding")
-        .map(|v| v.eq_ignore_ascii_case("chunked"))
-        .unwrap_or(false)
-    {
+    if resp.header("transfer-encoding").map(|v| v.eq_ignore_ascii_case("chunked")).unwrap_or(false) {
         bail!("{url}: chunked responses are not supported (Apple answers with Content-Length)");
     }
     let mut body_bytes = raw[end + 4..].to_vec();
@@ -256,9 +294,7 @@ impl RangedFile {
 
     /// Make sure the buffer covers [position, position+want).
     fn fill(&mut self, want: u64) -> std::io::Result<()> {
-        if self.position >= self.buffer_start
-            && self.position + want <= self.buffer_start + self.buffer.len() as u64
-        {
+        if self.position >= self.buffer_start && self.position + want <= self.buffer_start + self.buffer.len() as u64 {
             return Ok(());
         }
         let chunk = READ_AHEAD.min(self.length.saturating_sub(self.position)).max(1);
@@ -325,6 +361,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_dns_retries_after_empty_answer_and_preserves_address_order() {
+        let host = "example.invalid";
+        assert!(ikernel_addrs(host, 443, |_, _| Ok(0)).unwrap().is_empty());
+        let addrs = ikernel_addrs(host, 8443, |name, out| {
+            assert_eq!(name, host);
+            out[..8].copy_from_slice(&[192, 0, 2, 1, 198, 51, 100, 2]);
+            Ok(8)
+        })
+        .unwrap();
+        assert_eq!(addrs, [SocketAddr::from(([192, 0, 2, 1], 8443)), SocketAddr::from(([198, 51, 100, 2], 8443))]);
+    }
+
+    #[test]
+    fn native_dns_rejects_malformed_replies_and_propagates_errors() {
+        use std::io::ErrorKind;
+        for len in [3, 516] {
+            let err = ikernel_addrs("example.invalid", 443, |_, _| Ok(len)).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidData);
+        }
+        let err = ikernel_addrs("example.invalid", 443, |_, _| Err(ErrorKind::TimedOut.into())).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn numeric_hosts_need_no_dns() {
+        let addrs = ikernel_addrs("192.0.2.1", 443, |_, _| panic!("queried literal")).unwrap();
+        assert_eq!(addrs, resolve("192.0.2.1", 443).unwrap());
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    #[test]
+    fn host_uses_system_dns() {
+        assert!(!uses_ikernel_dns());
+    }
+
+    #[test]
     fn user_agent_set() {
         assert!(!USER_AGENT.is_empty());
     }
@@ -357,10 +429,6 @@ mod tests {
         }
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         black_box(acc);
-        println!(
-            "BENCH sapd_httpc_client_config_100: {:.2} ms ({:.0} calls/s)",
-            ms,
-            (ITERS as f64) / (ms / 1000.0)
-        );
+        println!("BENCH sapd_httpc_client_config_100: {:.2} ms ({:.0} calls/s)", ms, (ITERS as f64) / (ms / 1000.0));
     }
 }

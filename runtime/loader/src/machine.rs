@@ -87,10 +87,25 @@ pub enum Mac {
 pub const CAMERA_REAR: u32 = 1;
 /// the front camera
 pub const CAMERA_FRONT: u32 = 2;
-/// The default /product unique-model with the cameras (`XL_CAMERA_MODEL`): in neither AVGestalt's nor
-/// CMCaptureGestalt's table of 41 iPhone models (so AVGestalt answers false, as with no name), and CMCapture's folder
-/// "OneiOS" is the hosted kernel's link to V54 (0088).
-pub const CAMERA_MODEL: &str = "OneiOSAP";
+/// The default /product unique-model with the cameras (`XL_CAMERA_MODEL`). Two readers go by it, and they want
+/// opposite things:
+///
+/// - CMCapture's folder and AVFCapture's AVGestalt look the name up in their tables of 41 iPhone models (the
+///   upper-cased value less a trailing "AP"). A name in neither table makes AVGestalt answer as with no name, so
+///   VirtualAudio builds no webcam subport and audio starts; the iPhone18,2's own "V54AP" is in both and stops
+///   all audio (2026-11-23).
+/// - CommCenter parses the same string with `TelephonyUtilParseHardwareModel` (24B156's
+///   libTelephonyUtilDynamic), which reads it **from the end**: everything before the last
+///   `<one letter><digits>` run is dropped, at least one digit is required, and the trailing letters decide the
+///   release type (`AP` = 2). "OneiOSAP" has no digit at all, so on 24B156 CommCenter aborted
+///   (`stripLongPrefix: received string parameter with no suffix (non-numeric) characters` ->
+///   `unrecognized machine/model` -> `NoBBRadioModule`) and the native radio never came up (2026-12-10).
+///
+/// "ONEIOSV54AP" satisfies both: CommCenter parses it to exactly what the working `V54AP` boot gave (prefix `V`,
+/// number 54, suffix `AP`, release type 2), while the name the two tables look up is `ONEIOSV54`, which is in
+/// neither. All upper case, so `FigCaptureGetModelSpecificName`'s `uppercaseString` is a no-op and the folder
+/// hosted 0088 links (`CMCapture.framework/ONEIOSV54`) is the folder CMCapture opens.
+pub const CAMERA_MODEL: &str = "ONEIOSV54AP";
 
 // The board xnuhost emulates: where its windows are (physical addresses inside /arm-io).
 pub const BOARD_ARMIO_BASE: u64 = 0x1000;
@@ -232,6 +247,9 @@ pub struct Machine {
     /// device-imei in /baseband; libMobileGestalt names both `IODeviceTree:/baseband` and `device-imei`). The node
     /// holds only this property (no compatible: nothing matches it). None: no /baseband, as before.
     pub imei: Option<String>,
+    pub native_cellular: bool,
+    /// The opt-in S26 Ultra variant of the guest baseband descriptor.
+    pub s26_baseband_node: bool,
     /// /product udid-version (24A446 V54's is 2: MobileGestalt's UniqueDeviceID is then CHIPID-ECID; without it adid
     /// and MobileGestaltHelper log `missing value for property udid-version`). None: no property, as before.
     pub udid_version: Option<u32>,
@@ -239,12 +257,13 @@ pub struct Machine {
     /// of RegionInfo from it, and Settings > General > About shows it as "Model Number". 6 to 15 of A-Z, 0-9 and `/`
     /// ([`model_number_property`]). None: no property, as before. (xnuhost's identity-model=.)
     pub model_number: Option<String>,
-    /// Production-fused device-tree identity (`identity-production-fuses=1`, default true; opt out with `=0`):
+    /// Production-fused device-tree identity (`identity-production-fuses=1`, default false):
     /// sets `/chosen` `certificate-production-status`, `effective-production-status-ap`, `certificate-security-mode`,
     /// `effective-security-mode-ap`, and `effective-security-mode-sep` to `1`, and populates root `region-info`
     /// (`LL/A` unless `region_info` is set) and `regulatory-model-number` (public model code unless
-    /// `regulatory_model_number` is set). Paired with `oneios-appleid-compat=1` (default on) so
-    /// `liboneios-activation.dylib` scopes dev-fuse answers to `mobileactivationd`.
+    /// `regulatory_model_number` is set). Opt-in only: requires `liboneios-activation.dylib` staged in
+    /// `/System/Library/Extensions/` so `mobileactivationd` still hactivates; keeping default `false` (dev-fused)
+    /// lets `mobileactivationd` hactivate natively and skips `Setup.app` cleanly on release runtimes (issue #109).
     pub production_fuses: bool,
     /// Optional override for root `region-info` (e.g. `LL/A`, NUL-padded to 32 bytes). Default None (emits `LL/A`
     /// only when `production_fuses` is true).
@@ -255,7 +274,7 @@ pub struct Machine {
     /// /product unique-model with the cameras (xnuhost's camera-model=): None gives an identity tree's own, else
     /// [`CAMERA_MODEL`]. A name that AVFCapture's AVGestalt knows ("V54AP") makes VirtualAudio build a webcam subport
     /// it has no DSP chain for, and audio never starts (2026-11-23); [`CAMERA_MODEL`] is in no such table, and the
-    /// hosted kernel (0088) shows CMCapture.framework/OneiOS as a link to V54.
+    /// hosted kernel (0088) shows CMCapture.framework/ONEIOSV54 (the name less AP) as a link to V54.
     pub unique_model: Option<String>,
     /// NUL-separated list for /chosen text-fixups (None or empty: no property)
     pub text_fixups: Option<Vec<u8>>,
@@ -332,9 +351,11 @@ impl Default for Machine {
             serial_number: None,
             mlb_serial_number: None,
             imei: None,
+            native_cellular: false,
+            s26_baseband_node: false,
             udid_version: None,
             model_number: None,
-            production_fuses: true,
+            production_fuses: false,
             region_info: None,
             regulatory_model_number: None,
             text_fixups: None,
@@ -864,12 +885,35 @@ impl Machine {
             0
         };
         self.product(root.add("product"), id_product, cameras);
-        // xnuhost's identity-imei=: /baseband device-imei only (the node an iPhone keeps its IMEI in).
-        if let Some(p) = self.imei.as_deref().and_then(imei_property) {
-            root.add("baseband").put("device-imei", p);
-        }
+        self.baseband(&mut root);
         self.arm_io(root.add("arm-io"), cameras)?;
         Ok(root)
+    }
+
+    fn baseband(&self, root: &mut Node) {
+        let imei = self.imei.as_deref().and_then(imei_property);
+        if !self.native_cellular && imei.is_none() {
+            return;
+        }
+        let bb = root.add("baseband");
+        if self.native_cellular {
+            bb.put_str("compatible", "baseband,n41");
+            bb.put_str("device_type", "baseband");
+            bb.put_u32("class", 3);
+            bb.put_u32("imeisv", if self.s26_baseband_node { 14 } else { 13 });
+            if self.s26_baseband_node {
+                // Only scalar compatibility properties: this virtual board has no Apple GPIO, SMC,
+                // power-controller links, or firmware configuration blob to import.
+                bb.put_u32("smc-thermal-report-version", 2);
+                bb.put_u32("backpowering-pin-count", 0);
+                bb.put_u32("default-options", 4);
+            }
+        }
+        if let Some(value) = imei {
+            bb.put("device-imei", value);
+        } else if self.native_cellular && self.s26_baseband_node {
+            bb.put("device-imei", [0u8; 32]); // No real handset identifier requested from Android.
+        }
     }
 
     fn chosen(&self, chosen: &mut Node) -> Result<(), Error> {
@@ -879,9 +923,9 @@ impl Machine {
             chosen.put_u32("chip-id", c.chip);
         }
         chosen.put_str("osenvironment", "main");
-        // Default (production_fuses == true): report production-fused globally (all 5 keys = 1); paired with
-        // oneios-appleid-compat=1 so liboneios-activation.dylib scopes dev-fuse answers to mobileactivationd alone.
-        // Opt-out (identity-production-fuses=0): dev-fused (0) so mobileactivationd hactivates natively without shims.
+        // Default (production_fuses == false): dev-fused (0) so mobileactivationd hactivates natively without shims.
+        // Opt-in (identity-production-fuses=1): report production-fused globally (all 5 keys = 1); requires
+        // liboneios-activation.dylib staged alongside oneios-appleid-compat=1 so mobileactivationd stays activated.
         let prod = u32::from(self.production_fuses);
         chosen.put_u32("certificate-production-status", prod);
         chosen.put_u32("effective-production-status-ap", prod);
@@ -1095,6 +1139,15 @@ impl Machine {
             v[4..].copy_from_slice(&1u32.to_le_bytes());
             product.put("display-corner-radius", v);
         }
+
+        // /product island-notch-location (24A446 V54's is the u32 144): a non-zero value tells the userland's
+        // s25u-ui addon (`liboneios-s25u-ui.dylib`, its `dt_has_island`: a CFData of 4 bytes, the first u32
+        // read little-endian and compared to zero) that the guest has a Dynamic Island, so it hooks
+        // SpringBoard's SBSystemAperture instead of drawing its static fallback pill. An identity tree's own
+        // value stays.
+        if product.get("island-notch-location").is_none() {
+            product.put_u32("island-notch-location", 144);
+        }
         // CoreUI's memory class (ONEIOS_MEMORY_CLASS, off by default: an identity tree's own value stays, a tree without
         // one has none). CoreUI sizes its caches by it; Apple's 12 is the 12 GB iPhone's, not a VM's. Written in the
         // width the identity's property has (4 bytes without one).
@@ -1119,10 +1172,10 @@ impl Machine {
         // its table of 41 iPhone models and answers its webcam key true, VirtualAudio's RoutingSettings_N71 then builds
         // a webcam subport whose DSP list exists only with input processing on (here it is off), its precondition
         // fails, and VirtualAudio never starts: no speaker, no volume, no haptics (iOS's log, v0.1.16, 2026-11-23: "Need
-        // valid DSPConfig for webcam recording", VA Init Status: 1). CAMERA_MODEL ("OneiOSAP") is in no such table, so
-        // AVGestalt answers as with no name, and the hosted kernel (0088) shows CMCapture.framework/OneiOS as a link to
-        // the sealed V54 folder. self.unique_model (xnuhost's camera-model=) wins; without it an identity tree's
-        // /product keeps its own.
+        // valid DSPConfig for webcam recording", VA Init Status: 1). CAMERA_MODEL ("ONEIOSV54AP") is in no such table,
+        // so AVGestalt answers as with no name, and the hosted kernel (0088) shows CMCapture.framework/ONEIOSV54 as a
+        // link to the sealed V54 folder. self.unique_model (xnuhost's camera-model=) wins; without it an identity
+        // tree's /product keeps its own.
         if cameras != 0 {
             let cam = product.add("camera");
             if cameras & CAMERA_REAR != 0 {
@@ -1404,6 +1457,33 @@ mod memory_class_tests {
         assert_eq!(Machine::default().memory_class, MemoryClass::Off);
     }
 
+    #[test]
+    fn s26_baseband_is_gated_and_uses_one_node_without_host_identity() {
+        let mut m = Machine { s26_baseband_node: true, ..Default::default() };
+        let mut root = Node::new("device-tree");
+        m.baseband(&mut root);
+        assert!(root.children.is_empty());
+
+        m.native_cellular = true;
+        m.baseband(&mut root);
+        assert_eq!(root.children.len(), 1);
+        let node = &root.children[0];
+        assert_eq!(node.name(), b"baseband");
+        assert_eq!(node.get("compatible").and_then(|p| p.str()), Some("baseband,n41"));
+        assert_eq!(node.get("imeisv").and_then(|p| p.u32()), Some(14));
+        assert_eq!(node.get("device-imei").unwrap().value, [0u8; 32]);
+        assert!(node.get("interrupt-parent").is_none());
+        assert!(node.get("config").is_none());
+
+        let mut root = Node::new("device-tree");
+        m.s26_baseband_node = false;
+        m.imei = Some("000000000000000".into());
+        m.baseband(&mut root);
+        assert_eq!(root.children.len(), 1);
+        assert_eq!(root.children[0].get("imeisv").and_then(|p| p.u32()), Some(13));
+        assert_eq!(root.children[0].get("device-imei").unwrap().value[0], b'0');
+    }
+
     /// Off (the default): no property and the same tree, so the S24 Ultra's /product and identity hash stay as they
     /// were. Auto and a fixed class: the property, 4 bytes without an identity tree.
     #[test]
@@ -1469,10 +1549,9 @@ mod production_fuses_tests {
     }
 
     #[test]
-    fn opt_out_dev_fuses_keeps_no_extra_root_properties() {
-        let mut m = base_machine();
-        assert!(m.production_fuses);
-        m.production_fuses = false;
+    fn default_dev_fuses_keeps_no_extra_root_properties() {
+        let m = base_machine();
+        assert!(!m.production_fuses);
         let t = m.tree().unwrap();
         let chosen = t.child("chosen").unwrap();
         assert_eq!(u32_prop(chosen, "certificate-production-status"), Some(0));
@@ -1487,12 +1566,12 @@ mod production_fuses_tests {
     }
 
     #[test]
-    fn default_production_fuses_sets_all_five_chosen_keys_and_root_metadata() {
-        let mut off = base_machine();
-        off.production_fuses = false;
+    fn opt_in_production_fuses_sets_all_five_chosen_keys_and_root_metadata() {
+        let off = base_machine();
         let off_tree = off.tree().unwrap();
         let mut m = base_machine();
-        assert!(m.production_fuses);
+        assert!(!m.production_fuses);
+        m.production_fuses = true;
         let t = m.tree().unwrap();
         let chosen = t.child("chosen").unwrap();
         for key in [

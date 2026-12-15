@@ -4,14 +4,14 @@
 # The task stub and the test kernel are bare-metal programs (aarch64-unknown-none): their own workspaces, excluded here.
 [workspace]
 resolver = "2"
-members = ["core", "abi", "loader", "bridges", "bridges/camera", "bridges/cell", "bridges/cell/parse", "bridges/encoder", "display", "gunyah", "switches", "xnuhost", "xnuhost/drm2kgsl", "package"]
+members = ["core", "abi", "loader", "bridges", "bridges/camera", "bridges/cell", "bridges/cell/parse", "bridges/encoder", "display", "gunyah", "native/bridge", "switches", "xnuhost", "xnuhost/drm2kgsl", "package"]
 exclude = ["xnuhost/stub", "xnuhost/testkernel"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-rust-version = "1.85"
+rust-version = "1.88"
 
 [workspace.dependencies]
 libc = "0.2"

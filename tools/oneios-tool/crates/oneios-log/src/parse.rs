@@ -54,9 +54,7 @@ fn tag_at(text: &str, at: usize) -> bool {
         (i > start).then_some(i)
     };
     if rest.starts_with(b"oneios-") {
-        if let Some(i) = word_then(7, |c| {
-            c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-'
-        }) {
+        if let Some(i) = word_then(7, |c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-') {
             return rest[i..].starts_with(b": ");
         }
     } else if rest.starts_with(b"ONEIOS ") {
@@ -68,8 +66,7 @@ fn tag_at(text: &str, at: usize) -> bool {
             return false; // `sheng-ubt sheng-exc: ...` is one record
         }
         if let Some(i) = word_then(6, |c| c.is_ascii_lowercase()) {
-            return matches!(rest.get(i), Some(b':') | Some(b'['))
-                || rest[i..].starts_with(b" sheng-exc:");
+            return matches!(rest.get(i), Some(b':') | Some(b'[')) || rest[i..].starts_with(b" sheng-exc:");
         }
     }
     false
@@ -133,12 +130,7 @@ fn parse_line_into(no: usize, raw: &[u8], out: &mut Vec<Rec>) {
     let framed = text.strip_prefix('[').and_then(|rest| {
         let close = rest.find(']')?;
         let time: f64 = rest[..close].trim().parse().ok()?;
-        Some((
-            time,
-            rest[close + 1..]
-                .strip_prefix(' ')
-                .unwrap_or(&rest[close + 1..]),
-        ))
+        Some((time, rest[close + 1..].strip_prefix(' ').unwrap_or(&rest[close + 1..])))
     });
     let Some((time, rest)) = framed else {
         out.push(make_rec(None, Src::Raw, text));
@@ -224,11 +216,7 @@ pub fn parse(path: &str, data: &[u8]) -> Log {
             recs[i - 1].tail_cut = true;
         }
     }
-    Log {
-        path: path.to_string(),
-        lines: lines.len(),
-        recs,
-    }
+    Log { path: path.to_string(), lines: lines.len(), recs }
 }
 
 pub fn load(path: &Path) -> Result<Log> {
@@ -252,15 +240,17 @@ pub struct Boot {
 pub fn boots(log: &Log) -> Vec<Boot> {
     let mut starts = vec![0usize];
     let mut banner = false;
+    let mut launch = false;
     for (i, r) in log.recs.iter().enumerate() {
-        let start_line = matches!(r.src, Src::Host(_))
-            && (r.text.starts_with("xnuhost: session ABI")
-                || r.text.starts_with("the guest asked for a restart"));
+        let start_line = matches!(r.src, Src::Host(_)) && is_launch(&r.text);
+        let restart = matches!(r.src, Src::Host(_)) && r.text.starts_with("the guest asked for a restart");
         let is_banner = r.src == Src::Guest && r.text.starts_with("Darwin Kernel Version");
-        if (start_line || is_banner) && banner {
+        if (start_line && launch) || ((start_line || restart || is_banner) && banner) {
             starts.push(i);
             banner = false;
+            launch = false;
         }
+        launch |= start_line;
         if is_banner {
             banner = true;
         }
@@ -280,6 +270,10 @@ pub fn boots(log: &Log) -> Vec<Boot> {
         });
     }
     out
+}
+
+pub(crate) fn is_launch(line: &str) -> bool {
+    line.starts_with("xnuhost: session ABI ") || line.starts_with("oneios-gunyah: session ABI ")
 }
 
 /// A cursor over a record's text that reads the number after a label and moves on: fields that a cut record or
@@ -334,10 +328,7 @@ impl<'a> Scan<'a> {
             return None;
         }
         let len = self.number_len();
-        let value = self.text[self.at..self.at + len]
-            .trim_start_matches('+')
-            .parse::<f64>()
-            .ok();
+        let value = self.text[self.at..self.at + len].trim_start_matches('+').parse::<f64>().ok();
         match value {
             Some(v) => {
                 self.at += len;

@@ -10,27 +10,13 @@ use std::process::Command;
 
 const TARGET: &str = "aarch64-linux-android";
 const NDK_REVISION: &str = "28.2.13676358";
-const STATIC: &[&str] = &[
-    "xnuhost",
-    "gpuctl",
-    "bridgectl",
-    "wifictl",
-    "brightctl",
-    "batteryctl",
-    "thermalctl",
-    "sensorctl",
-];
-const DYNAMIC: &[&str] = &[
-    "oneios-audio",
-    "oneios-camera",
-    "camctl",
-    "oneios-encoder",
-    "encctl",
-];
+const STATIC: &[&str] =
+    &["xnuhost", "gpuctl", "bridgectl", "wifictl", "brightctl", "batteryctl", "thermalctl", "sensorctl"];
+const DYNAMIC: &[&str] = &["oneios-audio", "oneios-camera", "camctl", "oneios-encoder", "encctl", "oneios-drm-blit"];
 const USAGE: &str =
-    "usage: oneios-tool build runtime [--with-gunyah] STAGE | display OUT | gunyah [OUT] | --test";
+    "usage: oneios-tool build runtime [--with-gunyah] [--with-ikernel] STAGE | display OUT | gunyah [OUT] | --test";
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Component {
     All,
     Display,
@@ -51,21 +37,12 @@ fn setting(name: &str) -> Option<OsString> {
 
 fn checked(command: &mut Command) -> io::Result<()> {
     let status = command.status().map_err(|err| {
-        io::Error::new(
-            err.kind(),
-            format!(
-                "could not start {}: {err}",
-                command.get_program().to_string_lossy()
-            ),
-        )
+        io::Error::new(err.kind(), format!("could not start {}: {err}", command.get_program().to_string_lossy()))
     })?;
     if status.success() {
         Ok(())
     } else {
-        Err(io::Error::other(format!(
-            "{}: {status}",
-            command.get_program().to_string_lossy()
-        )))
+        Err(io::Error::other(format!("{}: {status}", command.get_program().to_string_lossy())))
     }
 }
 
@@ -80,15 +57,9 @@ impl Drop for Scratch {
 impl Scratch {
     fn new(target: &Path) -> io::Result<Self> {
         fs::create_dir_all(target)?;
-        let output = Command::new("mktemp")
-            .arg("-d")
-            .arg(target.join("display-stage.XXXXXX"))
-            .output()?;
+        let output = Command::new("mktemp").arg("-d").arg(target.join("display-stage.XXXXXX")).output()?;
         if !output.status.success() {
-            return Err(io::Error::other(format!(
-                "mktemp: {}",
-                String::from_utf8_lossy(&output.stderr).trim_end()
-            )));
+            return Err(io::Error::other(format!("mktemp: {}", String::from_utf8_lossy(&output.stderr).trim_end())));
         }
         use std::os::unix::ffi::OsStringExt;
         let mut path = output.stdout;
@@ -110,37 +81,19 @@ struct Build {
 impl Build {
     fn command(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
         let mut command = Command::new(program);
-        command
-            .current_dir(&self.runtime)
-            .env("NDK", &self.ndk)
-            .env("PATH", &self.path);
+        command.current_dir(&self.runtime).env("NDK", &self.ndk).env("PATH", &self.path);
         if let Some(virgl) = &self.virgl {
             command.env("VIRGL", virgl);
         }
         command
     }
 
-    fn cargo(
-        &self,
-        target_dir: &Path,
-        jobs: usize,
-        static_link: bool,
-        args: &[&str],
-    ) -> io::Result<()> {
+    fn cargo(&self, target_dir: &Path, jobs: usize, static_link: bool, args: &[&str]) -> io::Result<()> {
         let mut command = self.command("cargo");
-        command.env("CARGO_TARGET_DIR", target_dir).args([
-            "build",
-            "--release",
-            "--locked",
-            "--target",
-            TARGET,
-        ]);
+        command.env("CARGO_TARGET_DIR", target_dir).args(["build", "--release", "--locked", "--target", TARGET]);
         command.arg("--jobs").arg(jobs.to_string());
         if static_link {
-            command.args([
-                "--config",
-                &format!(r#"target.{TARGET}.rustflags=["-C","target-feature=+crt-static"]"#),
-            ]);
+            command.args(["--config", &format!(r#"target.{TARGET}.rustflags=["-C","target-feature=+crt-static"]"#)]);
         }
         checked(command.args(args))
     }
@@ -183,17 +136,8 @@ impl Build {
             .map(|entry| entry.path().join("d8"))
             .filter(|path| executable(path))
             .max()
-            .or_else(|| {
-                env::split_paths(&self.path)
-                    .map(|p| p.join("d8"))
-                    .find(|p| executable(p))
-            })
-            .ok_or_else(|| {
-                io::Error::other(format!(
-                    "no d8 (Android SDK build-tools) under {}",
-                    sdk.display()
-                ))
-            })?;
+            .or_else(|| env::split_paths(&self.path).map(|p| p.join("d8")).find(|p| executable(p)))
+            .ok_or_else(|| io::Error::other(format!("no d8 (Android SDK build-tools) under {}", sdk.display())))?;
         let classes = work.join("classes");
         let dex = work.join("dex");
         fs::create_dir_all(&classes)?;
@@ -212,26 +156,28 @@ impl Build {
         let mut d8 = self.command(d8);
         if let Some(jdk) = setting("JDK") {
             let jdk = std::path::absolute(jdk)?;
-            let path = env::join_paths(
-                std::iter::once(jdk.join("bin")).chain(env::split_paths(&self.path)),
-            )
-            .map_err(io::Error::other)?;
+            let path = env::join_paths(std::iter::once(jdk.join("bin")).chain(env::split_paths(&self.path)))
+                .map_err(io::Error::other)?;
             d8.env("JAVA_HOME", jdk).env("PATH", path);
         }
-        checked(
-            d8.args(["--release", "--min-api", "30", "--output"])
-                .arg(dex)
-                .arg(classes.join("OneiOSDisplay.class")),
-        )
+        // Keep the whole output of javac: nested helper types belong in the
+        // same D8 invocation for nestmate and lambda desugaring.
+        let mut inputs = Vec::new();
+        for entry in fs::read_dir(&classes)? {
+            let entry = entry?;
+            if entry.file_type()?.is_file() && entry.path().extension() == Some(std::ffi::OsStr::new("class")) {
+                inputs.push(entry.path());
+            }
+        }
+        inputs.sort();
+        if !inputs.iter().any(|path| path == &classes.join("OneiOSDisplay.class")) {
+            return Err(io::Error::other("javac produced no OneiOSDisplay.class"));
+        }
+        checked(d8.args(["--release", "--min-api", "30", "--output"]).arg(dex).args(inputs))
     }
 
     fn strip(&self, src: &Path, dest: &Path) -> io::Result<()> {
-        checked(
-            self.command(self.tools.join("llvm-strip"))
-                .arg("-o")
-                .arg(dest)
-                .arg(src),
-        )?;
+        checked(self.command(self.tools.join("llvm-strip")).arg("-o").arg(dest).arg(src))?;
         mode(dest, 0o755)
     }
 
@@ -249,15 +195,11 @@ fn mode(path: &Path, bits: u32) -> io::Result<()> {
 }
 
 fn executable(path: &Path) -> bool {
-    path.metadata()
-        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    path.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
-fn runtime(stage: &Path, component: Component, require_gunyah: bool) -> io::Result<()> {
-    oneios_common::job::step("Android runtime");
-    let root = std::path::absolute(oneios_phone::cycle::repo_root().map_err(io::Error::other)?)?;
-    let stage = std::path::absolute(stage)?;
-    let runtime = root.join("runtime");
+/// The pinned Android toolchain directory and its host tools.
+pub(crate) fn android_ndk() -> io::Result<(PathBuf, PathBuf)> {
     let home = setting("HOME").map(PathBuf::from);
     let darwin = cfg!(target_os = "macos");
     let ndk = ["NDK", "ANDROID_NDK_ROOT", "ANDROID_NDK_HOME"]
@@ -266,48 +208,39 @@ fn runtime(stage: &Path, component: Component, require_gunyah: bool) -> io::Resu
         .map(PathBuf::from)
         .or_else(|| {
             home.as_ref().map(|h| {
-                h.join(if darwin {
-                    "Library/Android/sdk"
-                } else {
-                    "Android/Sdk"
-                })
-                .join("ndk")
-                .join(NDK_REVISION)
+                h.join(if darwin { "Library/Android/sdk" } else { "Android/Sdk" }).join("ndk").join(NDK_REVISION)
             })
         })
         .ok_or_else(|| io::Error::other("set NDK to an Android NDK directory"))?;
     let ndk = std::path::absolute(ndk)?;
-    let host = if darwin {
-        "darwin-x86_64"
-    } else {
-        "linux-x86_64"
-    };
+    let host = if darwin { "darwin-x86_64" } else { "linux-x86_64" };
     let tools = ndk.join("toolchains/llvm/prebuilt").join(host).join("bin");
     let clang = tools.join("aarch64-linux-android30-clang");
     if !executable(&clang) {
-        return Err(io::Error::other(format!(
-            "no NDK compiler at {}",
-            clang.display()
-        )));
+        return Err(io::Error::other(format!("no NDK compiler at {}", clang.display())));
     }
+    Ok((ndk, tools))
+}
+
+fn runtime(stage: &Path, component: Component, require_gunyah: bool, with_ikernel: bool) -> io::Result<()> {
+    oneios_common::job::step("Android runtime");
+    let root = std::path::absolute(oneios_phone::cycle::repo_root().map_err(io::Error::other)?)?;
+    let stage = std::path::absolute(stage)?;
+    let runtime = root.join("runtime");
+    let (ndk, tools) = android_ndk()?;
+    let home = setting("HOME").map(PathBuf::from);
     let cargo_bin = home.map(|h| h.join(".cargo/bin")).filter(|p| p.is_dir());
     let path = setting("PATH").unwrap_or_default();
-    let path = env::join_paths(cargo_bin.into_iter().chain(env::split_paths(&path)))
-        .map_err(io::Error::other)?;
+    let path = env::join_paths(cargo_bin.into_iter().chain(env::split_paths(&path))).map_err(io::Error::other)?;
     let gunyah = runtime.join("gunyah/Cargo.toml");
     if require_gunyah && !gunyah.is_file() {
-        return Err(io::Error::other(format!(
-            "Gunyah requested but {} is missing",
-            gunyah.display()
-        )));
+        return Err(io::Error::other(format!("Gunyah requested but {} is missing", gunyah.display())));
     }
     let virgl = if component != Component::All {
         None
     } else {
         let dir = std::path::absolute(
-            setting("VIRGL")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| root.join("external/virglrenderer")),
+            setting("VIRGL").map(PathBuf::from).unwrap_or_else(|| root.join("external/virglrenderer")),
         )?;
         if !dir.join("src/drm/drm2kgsl/drm2kgsl_renderer.c").is_file()
             && setting("XNUHOST_2D_ONLY").as_deref() != Some(std::ffi::OsStr::new("1"))
@@ -321,18 +254,11 @@ fn runtime(stage: &Path, component: Component, require_gunyah: bool) -> io::Resu
         // variable and will regenerate an earlier 2D-only renderer build.
         Some(dir)
     };
-    let build = Build {
-        runtime,
-        ndk,
-        tools,
-        path,
-        virgl,
-    };
+    let build = Build { runtime, ndk, tools, path, virgl };
     let target = build.runtime.join("target");
     let (static_dir, dynamic_dir) = if component == Component::Display {
-        let dynamic_dir = setting("CARGO_TARGET_DIR")
-            .map(|dir| build.runtime.join(dir))
-            .unwrap_or_else(|| target.join("display"));
+        let dynamic_dir =
+            setting("CARGO_TARGET_DIR").map(|dir| build.runtime.join(dir)).unwrap_or_else(|| target.join("display"));
         let mut static_dir = dynamic_dir.clone().into_os_string();
         static_dir.push("-static");
         (PathBuf::from(static_dir), dynamic_dir)
@@ -340,12 +266,10 @@ fn runtime(stage: &Path, component: Component, require_gunyah: bool) -> io::Resu
         (target.join("android-static"), target.join("android"))
     };
     let gunyah = component != Component::Display && (require_gunyah || gunyah.is_file());
-    let display = (component != Component::Gunyah)
-        .then(|| Scratch::new(&dynamic_dir))
-        .transpose()?;
+    let display = (component != Component::Gunyah).then(|| Scratch::new(&dynamic_dir)).transpose()?;
     let compile_static = |jobs| {
         if component == Component::All {
-            build.cargo(&static_dir, jobs, true, &["-p", "xnuhost", "--bins"])?;
+            build.cargo(&static_dir, jobs, true, &["-p", "xnuhost", "--bin", "xnuhost", "--bin", "gpuctl"])?;
             let mut args = vec!["-p", "onebridges"];
             for name in &STATIC[2..] {
                 args.extend(["--bin", name]);
@@ -353,12 +277,7 @@ fn runtime(stage: &Path, component: Component, require_gunyah: bool) -> io::Resu
             build.cargo(&static_dir, jobs, true, &args)?;
         }
         if gunyah {
-            build.cargo(
-                &static_dir,
-                jobs,
-                true,
-                &["-p", "oneios-gunyah", "--bin", "oneios-gunyah"],
-            )?;
+            build.cargo(&static_dir, jobs, true, &["-p", "oneios-gunyah", "--bin", "oneios-gunyah"])?;
         }
         if display.is_some() {
             build.cargo(&static_dir, jobs, true, &["-p", "oneios-display", "--bins"])?;
@@ -367,14 +286,10 @@ fn runtime(stage: &Path, component: Component, require_gunyah: bool) -> io::Resu
     };
     let compile_dynamic = |jobs| {
         if component == Component::All {
-            build.cargo(
-                &dynamic_dir,
-                jobs,
-                false,
-                &["-p", "onebridges", "--bin", "oneios-audio"],
-            )?;
+            build.cargo(&dynamic_dir, jobs, false, &["-p", "onebridges", "--bin", "oneios-audio"])?;
             build.cargo(&dynamic_dir, jobs, false, &["-p", "onecamera", "--bins"])?;
             build.cargo(&dynamic_dir, jobs, false, &["-p", "oneencoder", "--bins"])?;
+            build.cargo(&dynamic_dir, jobs, false, &["-p", "xnuhost", "--bin", "oneios-drm-blit"])?;
         }
         build.display_library(&dynamic_dir, jobs)
     };
@@ -393,16 +308,11 @@ fn runtime(stage: &Path, component: Component, require_gunyah: bool) -> io::Resu
                 let static_build = scope.spawn(|| compile_static(rust_jobs - dynamic_jobs));
                 let dex = (jobs > 2).then(|| scope.spawn(|| build.display_dex(&display.0)));
                 let dynamic_result = compile_dynamic(dynamic_jobs);
-                let static_result = static_build
-                    .join()
-                    .map_err(|_| io::Error::other("static build worker panicked"))?;
+                let static_result =
+                    static_build.join().map_err(|_| io::Error::other("static build worker panicked"))?;
                 let dex_result = match dex {
-                    Some(dex) => dex
-                        .join()
-                        .map_err(|_| io::Error::other("display Dex worker panicked"))?,
-                    None if static_result.is_ok() && dynamic_result.is_ok() => {
-                        build.display_dex(&display.0)
-                    }
+                    Some(dex) => dex.join().map_err(|_| io::Error::other("display Dex worker panicked"))?,
+                    None if static_result.is_ok() && dynamic_result.is_ok() => build.display_dex(&display.0),
                     None => Ok(()),
                 };
                 static_result.and(dynamic_result).and(dex_result)
@@ -430,10 +340,7 @@ fn runtime(stage: &Path, component: Component, require_gunyah: bool) -> io::Resu
         for (source, dest) in [
             (static_release.join("oneios-display"), "oneios-display"),
             (static_release.join("displayctl"), "displayctl"),
-            (
-                dynamic_release.join("liboneios_display.so"),
-                "liboneios-display.so",
-            ),
+            (dynamic_release.join("liboneios_display.so"), "liboneios-display.so"),
         ] {
             let dest = stage.join("bin").join(dest);
             if component == Component::Display {
@@ -448,79 +355,104 @@ fn runtime(stage: &Path, component: Component, require_gunyah: bool) -> io::Resu
         mode(&dex, 0o644)?;
     }
 
+    if with_ikernel {
+        crate::build_ikernel::stage_runtime(&root, &stage).map_err(io::Error::other)?;
+    }
     let output = stage.join(match component {
         Component::Gunyah => "bin/oneios-gunyah",
         Component::Display => "bin/oneios-display",
         Component::All => "bin/xnuhost",
     });
-    let check = if component == Component::Gunyah {
-        &output
-    } else {
-        &stage
-    };
-    checked(
-        build
-            .command(build.runtime.join("package/elf-check.sh"))
-            .arg(check),
-    )?;
-    println!(
-        "build: {} ({} bytes)",
-        output.display(),
-        output.metadata()?.len()
-    );
+    let check = if component == Component::Gunyah { &output } else { &stage };
+    checked(build.command(build.runtime.join("package/elf-check.sh")).arg(check))?;
+    println!("build: {} ({} bytes)", output.display(), output.metadata()?.len());
     Ok(())
 }
 
-pub fn run(args: &[String]) -> i32 {
-    let mut with_gunyah = setting("WITH_GUNYAH").as_deref() == Some(std::ffi::OsStr::new("1"));
+#[derive(Debug, Eq, PartialEq)]
+enum Action {
+    Help,
+    Test,
+    Usage,
+    Run { component: Component, stage: Option<PathBuf>, require_gunyah: bool, with_ikernel: bool },
+}
+
+fn parse_run_args(args: &[String], env_gunyah: bool, env_ikernel: bool) -> Action {
+    let mut with_gunyah = env_gunyah;
+    let mut with_ikernel = env_ikernel;
     let mut literal = false;
     let mut paths = Vec::new();
     for arg in args {
         match arg.as_str() {
-            "-h" | "--help" if !literal => {
-                println!("{USAGE}");
-                return 0;
-            }
-            "--test" if !literal => {
-                let result = oneios_phone::cycle::repo_root()
-                    .map_err(io::Error::other)
-                    .and_then(|root| Command::new(root.join("runtime/host-tests.sh")).status());
-                return match result {
-                    Ok(status) => status.code().unwrap_or(1),
-                    Err(err) => {
-                        eprintln!("build runtime: {err}");
-                        1
-                    }
-                };
-            }
+            "-h" | "--help" if !literal => return Action::Help,
+            "--test" if !literal => return Action::Test,
             "--with-gunyah" if !literal => with_gunyah = true,
+            "--with-ikernel" if !literal => with_ikernel = true,
             "--" if !literal => literal = true,
-            option if !literal && option.starts_with('-') => {
-                eprintln!("{USAGE}");
-                return 2;
-            }
+            option if !literal && option.starts_with('-') => return Action::Usage,
             _ => paths.push(arg.as_str()),
         }
     }
-    let result = match paths.as_slice() {
-        ["gunyah"] => {
-            let path = setting("GUNYAH_STAGE")
-                .map(PathBuf::from)
-                .map(Ok)
-                .unwrap_or_else(|| {
-                    oneios_phone::cycle::repo_root()
-                        .map(|root| root.join("out/gunyah"))
-                        .map_err(io::Error::other)
-                });
-            path.and_then(|path| runtime(&path, Component::Gunyah, true))
+    match paths.as_slice() {
+        ["gunyah"] if !with_ikernel => {
+            Action::Run { component: Component::Gunyah, stage: None, require_gunyah: true, with_ikernel: false }
         }
-        ["gunyah", stage] => runtime(Path::new(stage), Component::Gunyah, true),
-        ["display", stage] if !with_gunyah => runtime(Path::new(stage), Component::Display, false),
-        [stage] if !stage.is_empty() => runtime(Path::new(stage), Component::All, with_gunyah),
-        _ => {
+        ["gunyah", stage] if !with_ikernel => Action::Run {
+            component: Component::Gunyah,
+            stage: Some(PathBuf::from(stage)),
+            require_gunyah: true,
+            with_ikernel: false,
+        },
+        ["display", stage] if !with_gunyah && !with_ikernel => Action::Run {
+            component: Component::Display,
+            stage: Some(PathBuf::from(stage)),
+            require_gunyah: false,
+            with_ikernel: false,
+        },
+        [stage] if !stage.is_empty() && *stage != "gunyah" => Action::Run {
+            component: Component::All,
+            stage: Some(PathBuf::from(stage)),
+            require_gunyah: with_gunyah,
+            with_ikernel,
+        },
+        _ => Action::Usage,
+    }
+}
+
+pub fn run(args: &[String]) -> i32 {
+    let with_gunyah = setting("WITH_GUNYAH").as_deref() == Some(std::ffi::OsStr::new("1"));
+    let with_ikernel = setting("WITH_IKERNEL").as_deref() == Some(std::ffi::OsStr::new("1"));
+    let result = match parse_run_args(args, with_gunyah, with_ikernel) {
+        Action::Help => {
+            println!("{USAGE}");
+            return 0;
+        }
+        Action::Test => {
+            let result = oneios_phone::cycle::repo_root()
+                .map_err(io::Error::other)
+                .and_then(|root| Command::new(root.join("runtime/host-tests.sh")).status());
+            return match result {
+                Ok(status) => status.code().unwrap_or(1),
+                Err(err) => {
+                    eprintln!("build runtime: {err}");
+                    1
+                }
+            };
+        }
+        Action::Usage => {
             eprintln!("{USAGE}");
             return 2;
         }
+        Action::Run { component: Component::Gunyah, stage: None, require_gunyah, with_ikernel } => {
+            let path = setting("GUNYAH_STAGE").map(PathBuf::from).map(Ok).unwrap_or_else(|| {
+                oneios_phone::cycle::repo_root().map(|root| root.join("out/gunyah")).map_err(io::Error::other)
+            });
+            path.and_then(|path| runtime(&path, Component::Gunyah, require_gunyah, with_ikernel))
+        }
+        Action::Run { component, stage: Some(stage), require_gunyah, with_ikernel } => {
+            runtime(&stage, component, require_gunyah, with_ikernel)
+        }
+        Action::Run { stage: None, .. } => unreachable!("only gunyah omits stage"),
     };
     match result {
         Ok(()) => 0,
@@ -528,5 +460,35 @@ pub fn run(args: &[String]) -> i32 {
             eprintln!("build runtime: {err}");
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_with_ikernel_flag_and_env() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            parse_run_args(&s(&["--with-ikernel", "out/stage"]), false, false),
+            Action::Run {
+                component: Component::All,
+                stage: Some(PathBuf::from("out/stage")),
+                require_gunyah: false,
+                with_ikernel: true,
+            }
+        );
+        assert_eq!(
+            parse_run_args(&s(&["out/stage"]), false, true),
+            Action::Run {
+                component: Component::All,
+                stage: Some(PathBuf::from("out/stage")),
+                require_gunyah: false,
+                with_ikernel: true,
+            }
+        );
+        assert_eq!(parse_run_args(&s(&["--with-ikernel", "display", "out/stage"]), false, false), Action::Usage);
+        assert_eq!(parse_run_args(&s(&["gunyah"]), false, true), Action::Usage);
     }
 }

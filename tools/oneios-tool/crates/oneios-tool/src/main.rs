@@ -13,10 +13,16 @@ mod build_all;
 mod build_bars;
 mod build_guest;
 mod build_helpers;
+mod build_ikernel;
+mod build_ikernel_gpu;
+mod build_ikernel_guest;
 mod build_kernel;
+mod build_kit;
 mod build_package;
 mod build_progress;
 mod build_runtime;
+#[allow(dead_code)]
+mod jailbreak;
 
 #[derive(Subcommand)]
 enum BuildCommand {
@@ -28,6 +34,8 @@ enum BuildCommand {
     Kernel(build_kernel::Args),
     /// Build the Android runtime and display helpers
     Runtime,
+    /// Build the Rust ikernel, ikernel-gpuhost, and pinned iDroid artifacts for Android ARM64
+    Ikernel(build_ikernel::Args),
     /// Build the guest Metal and camera plugins or pack a boot addon
     Guest,
     /// Assemble and verify an iOS image set
@@ -36,6 +44,8 @@ enum BuildCommand {
     Package,
     /// Build optional guest service and debug helpers
     Helpers,
+    /// Build, check and pack the SAPD kit release archive (sapd-kit-<VERSION>.tar.zst)
+    Kit,
 }
 
 fn build_root() -> Result<std::path::PathBuf, String> {
@@ -170,7 +180,11 @@ fn own_options(args: &mut Vec<String>) -> Result<(), String> {
         let value = args.get(2).cloned().ok_or(format!("{option} needs a number"))?;
         match option.as_str() {
             "--jobs" => {
-                let n: usize = value.parse().ok().filter(|n| (1..=oneios_common::job::JOBS_MAX).contains(n)).ok_or(format!("--jobs {value}: 1 to {}", oneios_common::job::JOBS_MAX))?;
+                let n: usize = value
+                    .parse()
+                    .ok()
+                    .filter(|n| (1..=oneios_common::job::JOBS_MAX).contains(n))
+                    .ok_or(format!("--jobs {value}: 1 to {}", oneios_common::job::JOBS_MAX))?;
                 oneios_common::job::set_jobs(n);
             }
             _ => nice = Some(value.parse().map_err(|_| format!("--nice {value}: 10 to 19"))?),
@@ -186,7 +200,10 @@ fn own_options(args: &mut Vec<String>) -> Result<(), String> {
         oneios_common::job::set_nice(n).map_err(|e| format!("--nice {n}: {e}"))?;
     }
     if oneios_common::job::jobs_given() {
-        rayon::ThreadPoolBuilder::new().num_threads(oneios_common::job::jobs()).build_global().map_err(|e| format!("--jobs: {e}"))?;
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(oneios_common::job::jobs())
+            .build_global()
+            .map_err(|e| format!("--jobs: {e}"))?;
     }
     Ok(())
 }
@@ -220,21 +237,40 @@ fn main() {
         match args.get(2).map(String::as_str) {
             Some("all") => std::process::exit(match build_root() {
                 Ok(root) => build_all::run(&root, &args[3..]),
-                Err(error) => { eprintln!("build all: {error}"); 2 }
+                Err(error) => {
+                    eprintln!("build all: {error}");
+                    2
+                }
             }),
             Some("image") => std::process::exit(oneios_imagebuild::main(&args[3..])),
             Some("runtime") => std::process::exit(build_runtime::run(&args[3..])),
             Some("guest") => std::process::exit(match build_root() {
                 Ok(root) => build_guest::run(&root, &args[3..]),
-                Err(error) => { eprintln!("build guest: {error}"); 2 }
+                Err(error) => {
+                    eprintln!("build guest: {error}");
+                    2
+                }
             }),
             Some("package") => std::process::exit(match build_root() {
                 Ok(root) => build_package::run(&root, &args[3..]),
-                Err(error) => { eprintln!("build package: {error}"); 2 }
+                Err(error) => {
+                    eprintln!("build package: {error}");
+                    2
+                }
             }),
             Some("helpers") => std::process::exit(match build_root() {
                 Ok(root) => build_helpers::run(&root, &args[3..]),
-                Err(error) => { eprintln!("build helpers: {error}"); 2 }
+                Err(error) => {
+                    eprintln!("build helpers: {error}");
+                    2
+                }
+            }),
+            Some("kit") => std::process::exit(match build_root() {
+                Ok(root) => build_kit::run(&root, &args[3..]),
+                Err(error) => {
+                    eprintln!("build kit: {error}");
+                    2
+                }
             }),
             _ => {}
         }
@@ -253,15 +289,48 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("image") && args.get(2).map(String::as_str) == Some("fairplay-patch") {
         std::process::exit(oneios_corefp::patch::main(&args[3..]));
     }
+    // `image corefp-place` (oneios-corefp): the same FairPlay kit onto an ALREADY-STAGED set on the phone,
+    // from the installed Apple Music package (the OneOS app's root script; docs/corefp.md)
+    if args.get(1).map(String::as_str) == Some("image") && args.get(2).map(String::as_str) == Some("corefp-place") {
+        std::process::exit(oneios_corefp::place::main(&args[3..]));
+    }
+    // `corefp fetch` (oneios-corefp fetch): Apple Music's APKs from APKPure into a folder, for
+    // `image corefp-place --apk` when Apple Music is not installed (the app's root script)
+    if args.get(1).map(String::as_str) == Some("corefp") && args.get(2).map(String::as_str) == Some("fetch") {
+        std::process::exit(oneios_corefp::fetch::main(&args[3..]));
+    }
     // `image sapd-patch` (oneios-sapd): stage the opt-in storefront-signing service (sapd) and the
     // hakios Mescal inject library into an already-built set (docs/sapd.md)
     if args.get(1).map(String::as_str) == Some("image") && args.get(2).map(String::as_str) == Some("sapd-patch") {
         std::process::exit(oneios_sapd::main(&args[3..]));
     }
+    if args.get(1).map(String::as_str) == Some("sapd") && args.get(2).map(String::as_str) == Some("native") {
+        std::process::exit(oneios_sapd::native::main(&args[3..]));
+    }
+    // `sapd kit-fetch` (oneios-sapd kit): the SAPD kit and Apple's four pinned SAP files into an empty directory
+    // on the phone (docs/releases.md, "The SAPD kit")
+    if args.get(1).map(String::as_str) == Some("sapd") && args.get(2).map(String::as_str) == Some("kit-fetch") {
+        std::process::exit(oneios_sapd::kit_transfer::main(&args[3..]));
+    }
     // `image a56-gpu-place` (oneios-imagebuild a56gpu): the Galaxy A56's GPU plug-ins for a staged iOS 16.5 set, for the
     // app's root script at Update the kernel (docs/a56-gpu.md 6)
     if args.get(1).map(String::as_str) == Some("image") && args.get(2).map(String::as_str) == Some("a56-gpu-place") {
         std::process::exit(oneios_imagebuild::a56gpu::place_cmd(&args[3..]));
+    }
+    // `image patches` (oneios-imagebuild patches): whether the FairPlay / Apple ID / SAPD pieces are applied to the
+    // staged set (the app's status screen; docs/sapd.md, docs/corefp.md, docs/image-format.md)
+    if args.get(1).map(String::as_str) == Some("image") && args.get(2).map(String::as_str) == Some("patches") {
+        std::process::exit(oneios_imagebuild::patches::patches_cmd(&args[3..]));
+    }
+    // `image addon-merge` (oneios-imagebuild addonmerge): the staged runtime's boot add-on merged into the staged
+    // image set's own kernel.kc.gpuaddon (or placed as the set's sidecar), for the app's root script
+    if args.get(1).map(String::as_str) == Some("image") && args.get(2).map(String::as_str) == Some("addon-merge") {
+        std::process::exit(oneios_imagebuild::addonmerge::place_cmd(&args[3..]));
+    }
+    // `image sapd-place` (oneios-imagebuild sapdplace): the SAPD service add-on assembled on the phone from a kit
+    // folder, for the app's root script (docs/sapd.md)
+    if args.get(1).map(String::as_str) == Some("image") && args.get(2).map(String::as_str) == Some("sapd-place") {
+        std::process::exit(oneios_imagebuild::sapdplace::place_cmd(&args[3..]));
     }
     // `image build` (oneios-imagebuild: build.sh's steps in one process) is not one of imagetool.py's commands,
     // whose command line `image` keeps as it was.
@@ -273,12 +342,25 @@ fn main() {
             Tool::Build { command: BuildCommand::Fetch(args), .. } => {
                 match oneios_image::build_fetch::run(args, build_root().ok().as_deref()) {
                     Ok(()) => 0,
-                    Err(error) => { eprintln!("build fetch: {error}"); 1 }
+                    Err(error) => {
+                        eprintln!("build fetch: {error}");
+                        1
+                    }
                 }
             }
             Tool::Build { command: BuildCommand::Kernel(args), .. } => match build_root() {
                 Ok(root) => build_kernel::main(args, &root),
-                Err(error) => { eprintln!("build kernel: {error}"); 2 }
+                Err(error) => {
+                    eprintln!("build kernel: {error}");
+                    2
+                }
+            },
+            Tool::Build { command: BuildCommand::Ikernel(args), .. } => match build_root() {
+                Ok(root) => build_ikernel::main(args, &root),
+                Err(error) => {
+                    eprintln!("build ikernel: {error}");
+                    2
+                }
             },
             Tool::Build { .. } => unreachable!("build commands were dispatched before parsing"),
             Tool::Sym(cli) => oneios_sym::main(cli),
@@ -337,4 +419,28 @@ fn main() {
         },
     };
     std::process::exit(status);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_wires_ikernel_build_and_phone_diff() {
+        assert!(Top::try_parse_from(["oneios-tool", "build", "ikernel", "ref"]).is_ok());
+        assert!(Top::try_parse_from(["oneios-tool", "build", "ikernel", "fwprep", "--fwprep-ref"]).is_ok());
+        assert!(Top::try_parse_from(["oneios-tool", "build", "ikernel", "guest", "--guest-parts", "audio,dns"]).is_ok());
+        assert!(Top::try_parse_from([
+            "oneios-tool",
+            "phone",
+            "ikernel",
+            "diff",
+            "--log",
+            "trap,missing",
+            "--raw",
+            "/usr/local/bin/hello",
+            "arg1",
+        ])
+        .is_ok());
+    }
 }

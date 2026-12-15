@@ -1,6 +1,29 @@
 {
   "devices": [
     {
+      "name": "vivo-v27",
+      "label": "Vivo V27 5G (V2231, MT6886 Dimensity 7200)",
+      "models": [
+        "V2231"
+      ],
+      "devices": [
+        "V2231",
+        "PD2269"
+      ],
+      "socs": [
+        "MT6886"
+      ],
+      "platforms": [
+        "mt6886"
+      ],
+      "images": [
+        "24A446"
+      ],
+      "takeover": true,
+      "tested": true,
+      "note": "Hardware-tested on FuntouchOS 15 (Android 15, locked bootloader, temp root, non-KVM) with Mali-G610 Venus GPU, Wi-Fi, audio, haptics, touch, and VP9 decode. See docs/vivo-v27.md."
+    },
+    {
       "devices": [
         "e3q"
       ],

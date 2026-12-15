@@ -1,16 +1,21 @@
-<!-- VIVO-V27-FAST-CONTEXT -->
-## Vivo V27 5G Port — Token-Saving Context Rule
-1. Read `docs/vivo-v27.md`, `docs/vivo_v27_context_handoff.md`, `docs/vivo-v27-audit.md`, and `CHANGELOG.md` FIRST.
-2. Do NOT scan `docs/archive/` or `external/` unless explicitly asked for a specific file/symbol.
-<!-- /VIVO-V27-FAST-CONTEXT -->
+# FuniOS - AI Agent Working Rules
 
-# Project Rules: OneiOS-Vivo-V27
+FuniOS is an open-source fork of OneiOS focused on Vivo (FuntouchOS / OriginOS) devices while maintaining multi-vendor support for Samsung, Xiaomi, Google, and other ARM64 Android phones.
 
-- Target: Vivo V27 5G (`V2231`, `MT6886`, `Mali-G610`).
-- Keep replies short, telegraphic, and strictly focused on the requested task.
-- Never read or dump entire large docs (`docs/archive/*`, `CLAUDE.md`) unless explicitly asked for a specific section.
-- Prefer targeted search (`rg` / targeted file slices) over broad directory scans.
-- Do not read `external/virglrenderer/ci/` or generated/prebuilt files.
-- Summarize changes concisely; skip lengthy explanations unless asked.
-- Whenever shipping a fix, workflow change, or milestone, update `CHANGELOG.md`, `docs/vivo-v27.md`, and `docs/vivo_v27_context_handoff.md` in the same commit or immediately after.
+## Non-Negotiable Safety Rules
+1. **Zero flash / zero partition writes** by default. Stage all runtime, config, and image files under `/data/local/tmp/oneios/` and `/data/local/tmp/staging/`.
+2. **Never commit Apple binaries or large dumps** (no IPSWs, `kernel.kc`, kexts, `.img`, `.tar.zst`, or raw device logs).
+3. **Never break other vendors:** All device-specific knobs live in `devices.json`, `profiles/`, and `runtime/bridges/hw/host_device.rs` - never hardcode device hacks into shared bridges.
+4. **FuntouchOS / Android host safety:** Never kill `hwservicemanager`, never use `cgroup.freeze` on OEM UI UIDs, and always restore thermal policies and ringer state in cleanup traps.
+5. **Never disable `com.apple.bluetoothd`** in iOS `disabled.plist` - `audiomxd`'s `BTAudioHALPlugin` will poll `launchd` ~500-1,900x/s and pin `launchd[1]` at 100% CPU.
+6. **Honest reporting:** Distinguish clearly between what was verified on real hardware vs. CI-only vs. untested. Never gloss over stutter, freezes, or non-KVM limits.
 
+## Build & Device Workflow
+- **Heavy builds (Metal / `gpuaddon`, Rust, NDK):** Offload to GitHub Actions (`.github/workflows/build-v27-metal.yml` uses `macos-26` Apple Silicon). Do not require local Rust/Xcode/NDK installs on low-end contributor PCs.
+- **Root ADB from Windows PowerShell:** Always write pure-LF `.sh` scripts, `adb push` them to `/data/local/tmp/`, and run via `adb shell "su -c 'sh /data/local/tmp/x.sh && rm -f /data/local/tmp/x.sh'"` (never put `|`, `()`, or nested quotes inside inline `su -c '...'`).
+- **Memory rule:** Prefer `ram=auto`, `ram-lock=1`, `ram-ondemand=1`, `ram-giveback=1`, `ram-prefault=0`. Keep `boot-args` under 1024 bytes so `owner-hide-vmm=` and `droidvm-vt-paravirt=1` are never clipped.
+
+## Bundled Agent Skills & Templates
+- Skills: `.agents/skills/funios-device-port/SKILL.md` and `.agents/skills/funios-adb-test-loop/SKILL.md`
+- Starter prompts: `docs/agent-starter-prompt.md`
+- New device starter kit: `templates/new-device/`

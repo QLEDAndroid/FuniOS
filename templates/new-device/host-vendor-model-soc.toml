@@ -1,0 +1,35 @@
+# FuniOS Host Device Profile Template
+# Copy to: profiles/host-<vendor>-<model>-<soc>.toml
+
+[device]
+name = "vendor-model"
+label = "Vendor Model (MODEL_ID, SOC_NAME)"
+models = ["MODEL_ID"]
+devices = ["CODENAME"]
+socs = ["SOC_NAME"]
+platforms = ["PLATFORM"]
+os_tested = "Android 15 (FuntouchOS / OriginOS / One UI / HyperOS)"
+bootloader = "locked-non-kvm"
+
+[display]
+panel_fallback = "1080x2400@120"
+width = 792
+height = 1760
+scale = 2
+hz = 60
+present = "ahb"
+
+[gpu]
+backend = "auto"
+astc = 1
+
+[memory]
+ram = "auto"
+ram_lock = 1
+ram_ondemand = 1
+ram_giveback = 1
+ram_prefault = 0
+
+[boot]
+session_mode = "takeover"
+boot_args_add = "oneios-cpufreq-classes=0x3c8 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-reusable-keep=1 oneios-fault-around=8 oneios-gpu-role=1 oneios-airfair-deadline=1"

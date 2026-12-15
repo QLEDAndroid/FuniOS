@@ -1,230 +1,47 @@
-> **Vivo V27 5G (`V2231`, `MT6886`, Mali-G610 MC4) Fork:** This fork targets iOS 27.0.1 (`24A446`, `iPhone18,2`) on Vivo V27 5G via `oneios-venus` + Mesa Venus ICD (`--display shm --gpu venus`) with zero flashing (`ReSukiSU`). See [Vivo V27 Status](docs/vivo-v27.md), [Context Handoff](docs/vivo_v27_context_handoff.md), [Architecture Audit](docs/vivo-v27-audit.md), and [CHANGELOG.md](CHANGELOG.md).
+# FuniOS
 
-# OneiOS
+**FuniOS** is an open-source fork of [OneiOS](https://github.com/akshaynexus/OneiOS) focused on running real **iOS 27** on **Vivo devices running FuntouchOS** (and **OriginOS**, untested), while maintaining full multi-vendor support for **Samsung, Xiaomi, Google, and other Android devices** — in the open community spirit of [hackiosx.dev](https://hackiosx.dev/).
 
-Run **iOS 27** side by side with One UI on a rooted **Samsung Galaxy S24 Ultra** (`SM-S928B`), with multi-device support merged for the **Galaxy S25, S25+, S25 Ultra, S26, S26 Ultra, and Galaxy A56**. Nothing is flashed: the iOS image lives in a folder, One UI's Linux kernel keeps running, and you switch into iOS and back to One UI the way [OneOS](https://github.com/fahadalijaved/OneOS) switches Android systems.
-
-[![Latest Release](https://img.shields.io/github/v/release/akshaynexus/OneiOS?label=Download&style=flat-square&logo=github&color=brightgreen)](https://github.com/akshaynexus/OneiOS/releases/latest)
-![Device](https://img.shields.io/badge/Primary-Galaxy%20S24%20Ultra%20%7C%20SM8650-555555?style=flat-square)
-![iOS](https://img.shields.io/badge/iOS-27.2.1%20%2F%2027.0.1-007AFF?style=flat-square&logo=apple&logoColor=white)
-![Runtime](https://img.shields.io/badge/Runtime-Rust%20%2B%20metal2vulkan--rt-DEA584?style=flat-square&logo=rust&logoColor=white)
-[![Tracker](https://img.shields.io/badge/Status-iOSOnAnd%20Tracker-2EA44F?style=flat-square)](https://hackios.appaiproxy.com/device/s24-ultra)
-[![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](LICENSE)
-
-[What works](#what-works) · [Devices](#devices) · [Install and build](#install-and-build) · [Desktop GUI](#desktop-gui-optional) · [Known issues](#known-issues) · [Repository layout](#repository-layout) · [Credits](#credits) · [License](#license)
+> **Research project — not a daily driver.** There are no cellular calls, no Apple ID / App Store sign-in, and iOS security mitigations are disabled or stubbed. On locked-bootloader phones without KVM, performance is bounded by user-mode `mmap` emulation. **No Apple binaries, IPSWs, or firmware files are distributed in this repository.**
 
 ---
 
-## How it works
+## Supported & Target Devices
 
-Unlike Android guests in OneOS that run directly on the host Linux kernel, iOS userland requires Apple's XNU kernel. OneiOS runs a source-built **XNU 12377** as a userspace Linux process (`runtime/xnuhost`, written in Rust) on top of One UI's kernel:
+FuniOS keeps upstream OneiOS's device-table architecture (`devices.json`, `runtime/bridges/hw/host_device.rs`, `profiles/`) so anyone can port and contribute their own Android phone without forking the whole stack.
 
-- **Zero flashing:** The iOS image set stays in a directory alongside One UI; One UI's kernel and partitions remain untouched.
-- **Hardware bridges:** `xnuhost` exposes a `virtio-mmio` machine backed by `/dev/kgsl-3d0` (`drm2kgsl` + `metal2vulkan-rt` + Turnip), DRM/KMS 120 Hz takeover, evdev touch & S Pen, AAudio, Wi-Fi, Bluetooth, haptics, and HEVC hardware codecs.
-- **Safe return to One UI:** Hold **Volume Up + Volume Down** (with a `SIGKILL` backstop) to return in place to One UI. `xnuhost` never grabs side keys exclusively, never runs realtime threads, and never writes `/sys/power`.
+| Vendor / OS | Device | SoC / GPU | Bootloader / Mode | Status | Port Record |
+|---|---|---|---|---|---|
+| **Vivo (FuntouchOS 15)** | **Vivo V27 5G (`V2231`)** | MediaTek Dimensity 7200 (`MT6886`) / Mali-G610 MC4 | Locked (temp root, non-KVM) | **Tested — boots iOS 27.0.1** (GPU, Wi-Fi, audio, haptics, touch, VP9 decode, Safari) | [docs/vivo-v27.md](docs/vivo-v27.md) |
+| **Vivo (OriginOS)** | Community targets (X-series, iQOO, V-series) | Dimensity / Snapdragon | Unlocked KVM or temp root | **Untested — PRs welcome** | [docs/porting.md](docs/porting.md) |
+| **Samsung (One UI)** | Galaxy S24 Ultra, S25 / S25+ / S25 Ultra, A56 | Snapdragon 8 Gen 3 / 8 Elite, Exynos 1580 | Inherited from OneiOS | Inherited (`devices.json`) | `docs/` |
+| **Xiaomi / Other Android** | Community targets (Snapdragon & MediaTek) | Adreno / Mali | Unlocked KVM or non-KVM | **PRs welcome** | [docs/porting.md](docs/porting.md) |
 
-[Architecture](docs/architecture.md) · [Runtime switches & boot-args](docs/switches.md) · [GPU stack](docs/gpu.md) · [S24 Ultra Samsung-firmware facts (panel VRR, thermal ladder, camera inventory)](docs/s24u-firmware-mining.md) · [S Pen as Apple Pencil demo](https://www.reddit.com/r/hackios/comments/1y7j0oz/s_pen_emulated_as_apple_pencil_on_ios_27/)
-
----
-
-## What works
-
-Status below is synced directly from the live [iOSOnAnd tracker](https://hackios.appaiproxy.com/device/s24-ultra) using `scripts/tracker/sync-readme.sh`.
-
-<!-- tracker:s24-ultra:start -->
-<!-- Generated by scripts/tracker/sync-readme.sh from the iOSOnAnd tracker; edit the tracker, not this block. -->
-
-Live status of the Galaxy S24 Ultra on the [iOSOnAnd tracker](https://hackios.appaiproxy.com/device/s24-ultra): **in-progress**, iOS 27.2.1 (device record updated 2026-11-29). Areas: 12 works, 6 in progress, 1 broken, 6 unknown.
-
-**Best result:** iOS 27.2.1 (24B156) & 27.0.1 (24A446) to Home Screen on Rust runtime + metal2vulkan-rt: S Pen as Apple Pencil, haptics, touch, keyboard, Wi-Fi, BT, HEVC working; returns to One UI
-
-| Area | State | Detail | Updated | Source |
-|---|---|---|---|---|
-| Audio output | ✅ works | Audio output works, but laggy (OneiOS maintainer, 2026-11-25); volume control and the volume and power keys work. | 2026-11-25 | [README.md@6240cbe](https://github.com/akshaynexus/OneiOS/blob/6240cbe2d01a90abf3310ae2552b1e8a5dbfd897/README.md#the-owners-report-of-2026-11-25-galaxy-s24-ultra-oneios-v013x) |
-| Battery reporting | ✅ works | Real readings published to iOS on the phone (powerd's IOPMPowerSource from Android's power_supply nodes); stand-in tested on the PC | 2026-11-22 | README#what-works, docs/hardware.md §7c |
-| Bluetooth | ✅ works | Bluetooth works (OneiOS maintainer, 2026-11-25). | 2026-11-25 | [README.md@6240cbe](https://github.com/akshaynexus/OneiOS/blob/6240cbe2d01a90abf3310ae2552b1e8a5dbfd897/README.md#the-owners-report-of-2026-11-25-galaxy-s24-ultra-oneios-v013x) |
-| Boot to Home Screen | ✅ works | Boots to the Home Screen on the phone, semi-stable (OneiOS maintainer, 2026-11-25): lock screen, swipe unlock, apps. | 2026-11-25 | [README.md@6240cbe](https://github.com/akshaynexus/OneiOS/blob/6240cbe2d01a90abf3310ae2552b1e8a5dbfd897/README.md#the-owners-report-of-2026-11-25-galaxy-s24-ultra-oneios-v013x) |
-| GPU compositing | ✅ works | metal2vulkan-rt 89fb42079 + XR10 0012 boot addon (24B156 a58d6363...) loaded cleanly into backboardd and SpringBoard on SM-S928B (2026-11-28, v0.1.46 takeover, display=drm 3-buffer KMS 1440x3120@120, 60..120 Hz): 385 frames/10 s by page flip, 0 copies waited, 0 flips > 34 ms, 0 Metal/backboardd errors. | 2026-11-28 | [docs/releases.md@b1e9ea2](https://github.com/akshaynexus/OneiOS/blob/b1e9ea2b/docs/releases.md) |
-| Haptics | ✅ works | Fully working haptics on SM-S928B (OneiOS maintainer, 2026-11-28): UI, keyboard, Core Haptics and system haptics work through the Actuator + hosted 0078/0086 and the evdev force-feedback bridge. | 2026-11-28 | [README.md@22d6118](https://github.com/akshaynexus/OneiOS/blob/22d61182/README.md) |
-| Keyboard input | ✅ works | Keyboard works (OneiOS maintainer, 2026-11-23) | 2026-11-22 | [akshaynexus/OneiOS](https://github.com/akshaynexus/OneiOS) |
-| Return to One UI | ✅ works | Returns to One UI on the phone: the chord, with a SIGKILL backstop; never touches the side keys, realtime threads or /sys/power | 2026-11-22 | README#what-works |
-| SpringBoard stability | ✅ works | Booted cleanly on SM-S928B (2026-11-28, v0.1.46 takeover, iOS 27.2.1 24B156, pinned 0110 kernel.kc 0daa7ea98c78, OneOS 0.5.100): 0 panics, 0 xnuhost E lines, 0 backboardd/SpringBoard crashes, 0 jetsam kills, 6/6 touch gestures with frames. | 2026-11-28 | [docs/releases.md@b1e9ea2](https://github.com/akshaynexus/OneiOS/blob/b1e9ea2b/docs/releases.md) |
-| Touch + buttons | ✅ works | Touch, the volume keys and the power key work (OneiOS maintainer, 2026-11-25). The S Pen works again as an Apple Pencil with pressure and hover (OneiOS maintainer, 2026-11-28, v0.1.44). | 2026-11-28 | [README.md@2326a71](https://github.com/akshaynexus/OneiOS/blob/2326a717/README.md) |
-| Video encode (HEVC) | ✅ works | HEVC codec works (OneiOS maintainer, 2026-11-23) | 2026-11-22 | [akshaynexus/OneiOS](https://github.com/akshaynexus/OneiOS) |
-| Wi-Fi | ✅ works | Wi-Fi works (OneiOS maintainer, 2026-11-25). | 2026-11-25 | [README.md@6240cbe](https://github.com/akshaynexus/OneiOS/blob/6240cbe2d01a90abf3310ae2552b1e8a5dbfd897/README.md#the-owners-report-of-2026-11-25-galaxy-s24-ultra-oneios-v013x) |
-| Auto-brightness | 🟡 in progress | Brightness control works (the slider; OneiOS maintainer, 2026-11-25). Auto-brightness from the front light sensor (v0.1.29 and later) is not confirmed yet. | 2026-11-25 | [README.md@6240cbe](https://github.com/akshaynexus/OneiOS/blob/6240cbe2d01a90abf3310ae2552b1e8a5dbfd897/README.md#the-owners-report-of-2026-11-25-galaxy-s24-ultra-oneios-v013x) |
-| Camera capture | 🟡 in progress | Work in progress: the Camera app opens and shows a black preview (OneiOS maintainer, 2026-11-25). | 2026-11-25 | [README.md@6240cbe](https://github.com/akshaynexus/OneiOS/blob/6240cbe2d01a90abf3310ae2552b1e8a5dbfd897/README.md#the-owners-report-of-2026-11-25-galaxy-s24-ultra-oneios-v013x) |
-| Interrupts / Mach RPC | 🟡 in progress | Verified on the PC: 41k host-call IPIs vs 110 trapped (oneios-perf rpc:/0081: lines); the README gives no phone figure | 2026-11-22 | README#what-works |
-| Kernel memory opts | 🟡 in progress | Phone 2026-11-24: an unmap storm (11-12 million unmaps per 30 s against about 0.9 million maps, 400-550k vm_faults and 51k traps a second) found in the oneios-perf pmap lines; hosted 0101 sends a shared-region flush only to the tasks that have the page (built, not booted). The 0080 shared-region protect fast path's no-op count is still 0. | 2026-11-24 | [kernel/patches/oneios-hosted/README.md@main](https://github.com/akshaynexus/OneiOS/blob/main/kernel/patches/oneios-hosted/README.md) |
-| Metal acceleration | 🟡 in progress | repo claim: SpringBoard composites through the NativeAdrenoMetal plug-in (NativeMetal, metal2vulkan, Turnip) over virtio-gpu 3D, served by drm2kgsl on /dev/kgsl-3d0; 40-58 fps idle lock screen, 20-32 fps launches and Control Center; the plug-in refused a heap and a function for the camera (2026-11-23) | 2026-11-24 | [README.md@main](https://github.com/akshaynexus/OneiOS/blob/main/README.md#what-works) |
-| Thermals under load | 🟡 in progress | Still hot (SM-S928B, v0.1.40 takeover, 2026-11-27): host CPU 720-757% of 800 with all clusters at their top clocks, SoC 95 C (thermal heavy at +63 s, trapping by the case at +223 s), 2.5-3.5 A drain; causes traced: software video decode (fixed v0.1.41), the display's flush blocking the GPU lane (fixed v0.1.41), backboardd's GPU memory growth and paging (open). | 2026-11-27 | [docs/releases.md@661b574](https://github.com/akshaynexus/OneiOS/blob/661b5746/docs/releases.md) |
-| Sensors (general) | ❌ broken | No motion sensors in iOS: the input transport's code for them is compiled and finds no such device; the light sensor attaches with no readings yet (see Auto-brightness) | 2026-11-22 | docs/hardware.md §7b |
-
-Unknown or not a goal: Cellular modem, Face ID, Passcode, Phone calls, SMS, Wallet.
-
-**GPU:** Adreno 750, Forwarded to Android's GPU (`virtio-gpu`): iOS guest (xnuhost on One UI's kernel) -> SpringBoard/CoreAnimation -> NativeAdrenoMetal plug-in (NativeMetal, metal2vulkan rt, Turnip) -> virtio-gpu 3D -> drm2kgsl -> /dev/kgsl-3d0 -> Adreno 750; takeover: xnuhost drives the panel through DRM/KMS; 23-34 fps (takeover, display=drm, 1440x3120 at 120 Hz (v0.1.40, 2026-11-27); was 40-58 on the idle lock screen (2026-11-11). v0.1.41 removes the vblank wait and the second copy from the GPU lane (not measured yet)); 3 known GPU issue(s), 2 not fixed.
-
-**Features:** S Pen (✅ works), Video playback (✅ works).
-
-Updated with `scripts/tracker/sync-readme.sh --write`; the tracker is the source of truth ([docs/fork-backport.md](docs/fork-backport.md) Phase 4).
-<!-- tracker:s24-ultra:end -->
-
-On 2026-12-04, the S24 Ultra upgraded an existing 27.0.1 Data store to 27.2.1 in 479 seconds. A subsequent
-recovery boot re-registered the stock Safari, Camera, and App Store bundles from the staged system image.
-See the [upgrade results](docs/migration-24b156-2026-12-04.md#s24-ultra-upgrade-result) and
-[app recovery steps](docs/building.md#system-apps-after-an-ios-upgrade).
-
-[Hardware bridge details](docs/hardware.md) · [Release history](docs/releases.md) · [Kernel patch series](kernel/patches/oneios-hosted/README.md)
+See [devices.json](devices.json) for the full machine-readable device list.
 
 ---
 
-## Devices
+## Documentation & Starter Kit
 
-Primary tested target: **Galaxy S24 Ultra** (`SM-S928B`, SM8650). Support for the **S25, S25+, S25 Ultra, S26, S26 Ultra, Galaxy A56, and Galaxy S23** is merged into `main` behind per-device profiles without altering S24 Ultra defaults.
-
-<!-- tracker:devices:start -->
-<!-- Generated by scripts/tracker/sync-readme.sh from scripts/tracker/devices.tsv and the iOSOnAnd tracker. -->
-
-| | Device | OneiOS support | Tracker status | Best result |
-|---|---|---|---|---|
-| ![Galaxy S24 Ultra](docs/images/s24-ultra.jpg) | Galaxy S24 Ultra (SM-S928, SM8650) — **this repo** · [docs/hardware.md](docs/hardware.md) · [tracker](https://hackios.appaiproxy.com/device/s24-ultra) | primary | in-progress, iOS 27.2.1 (updated 2026-11-29) | iOS 27.2.1 (24B156) & 27.0.1 (24A446) to Home Screen on Rust runtime + metal2vulkan-rt: S Pen as Apple Pencil, haptics, touch, keyboard, Wi-Fi, BT, HEVC working; returns to One UI |
-| ![Galaxy S25 Ultra](docs/images/s25-ultra.jpg) | Galaxy S25 Ultra (SM-S938, SM8750) — [YumikoHayamato/OneiOS](https://github.com/YumikoHayamato/OneiOS), [denis0001-dev/OneiOS-S25-Ultra](https://github.com/denis0001-dev/OneiOS-S25-Ultra), [xaxaapple/s25ver](https://github.com/xaxaapple/s25ver) · [docs/s25.md](docs/s25.md) · [tracker](https://hackios.appaiproxy.com/device/s25-ultra) | merged | in-progress, iOS 27 (updated 2026-11-22) | SpringBoard, touch and the key return on device (YumikoHayamato/OneiOS sessions 1-7 on an SM-S938B, the fork's record) |
-|  | Galaxy S25+ (SM-S936, SM8750) — [Clysmic590/OneIOS-s25plus](https://github.com/Clysmic590/OneIOS-s25plus) · [docs/s25.md](docs/s25.md) · [tracker](https://hackios.appaiproxy.com/device/s25-plus) | merged | unknown, iOS 27 (updated 2026-11-29) | Host profile galaxy-s25-plus (1440x3120@120, SM8750) and S25+ runtime/fence fixes merged in OneiOS main (PR #94, host-tested; fork-claimed boots on Clysmic590/OneIOS-s25plus) |
-|  | Galaxy S25 (SM-S931, SM8750) — [NoNameBuilder/OneiOS](https://github.com/NoNameBuilder/OneiOS), [xaxaapple/s25ver](https://github.com/xaxaapple/s25ver) · [docs/s25.md](docs/s25.md) · [tracker](https://hackios.appaiproxy.com/device/s25) | merged | in-progress, iOS 27 (updated 2026-11-22) | Source-level port (NoNameBuilder/OneiOS), no on-device run; panel-fallback=1080x2340@120 by detection |
-| ![Galaxy S26 Ultra](docs/images/s26-ultra.jpg) | Galaxy S26 Ultra (SM-S948, SM8850) — [YMGPwcca/OneiOS](https://github.com/YMGPwcca/OneiOS) · [docs/s26.md](docs/s26.md) · [tracker](https://hackios.appaiproxy.com/device/s26-ultra) | merged | in-progress, iOS 27 (updated 2026-11-22) | ~600 s iOS 27 run on device (YMGPwcca/OneiOS, fork claim); return to One UI not verified |
-|  | Galaxy S26 (SM-S941/SM-S942/SC-51G, SM8850 or Exynos) — [burugou05-wq/OneiOS](https://github.com/burugou05-wq/OneiOS) · [docs/s26.md](docs/s26.md) · [tracker](https://hackios.appaiproxy.com/device/s26) | merged | unknown, iOS 27 (updated 2026-11-29) | Base Galaxy S26 host rows (m1q SM8850 & m1s Exynos 2600) and OneOS profile-gated switch support merged (OneOS PR #14, host-tested; fork-claimed Home Screen + return on docomo SC-51G by burugou05-wq) |
-| ![Galaxy A56](docs/images/a56.jpg) | Galaxy A56 (SM-A566E, Exynos 1580) — [Musicalista/OneiOS-A56](https://github.com/Musicalista/OneiOS-A56) · [docs/a56.md](docs/a56.md) · [tracker](https://hackios.appaiproxy.com/device/a56) | merged | in-progress, iOS 16.5 (20F66) (updated 2026-11-29) | iOS 16.5 (20F66) to the lock screen on device (v0.1.24); touch (0103-hid-digitizer-ios16), AIDL BT, and Xclipse amdgpu/OneiOSRadeonMetal plug-ins merged in OneiOS main (host-tested) |
-|  | Galaxy S23 (SM-S911, SM8550) · [docs/s23.md](docs/s23.md) | merged (devices.tsv) | not on the tracker yet | — |
-<!-- tracker:devices:end -->
-
-> **Porting another phone?** Run `tools/probe/s25-probe.sh` on device, add a host profile, and open a PR — see [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/forks.md](docs/forks.md).
->
-> *Device photos: official Samsung product images ([samsung.com](https://www.samsung.com/us/smartphones/galaxy-s25-ultra/), Samsung Newsroom), © Samsung Electronics, used for identification. Galaxy A56 photo: [Captainmorlypogi1959 via Wikimedia Commons](https://commons.wikimedia.org/wiki/File:Samsung_Galaxy_A56_5G_2025_(cropped).jpg) (CC BY-SA 4.0).*
+- **[Vivo V27 5G Port Record](docs/vivo-v27.md)** — Verified hardware status, working config (`tools/v27/saved/`), Mali-G610 findings, and honest non-KVM benchmarks.
+- **[Port FuniOS to Your Device](docs/porting.md)** — Step-by-step guide to probing and porting Vivo (FuntouchOS / OriginOS), Samsung, Xiaomi, or other Android devices.
+- **[AI Agent Starter Prompts](docs/agent-starter-prompt.md)** — Ready-to-paste prompts for Codex CLI, Claude Code, Antigravity, Gemini CLI, and Cursor (plus reusable skills in `.agents/skills/` and templates in `templates/new-device/`).
+- **[Contributing Guide](CONTRIBUTING.md)** — PR rules, CI checks, and how to submit a device port.
+- **[Credits](CREDITS.md)** — Upstream OneiOS and community contributors.
 
 ---
 
-## Install and build
+## Open Problems (Help Wanted!)
 
-### Using a release (on device)
-
-1. Download the **OneOS APK** and **OneiOS runtime package** from [Latest Release](https://github.com/akshaynexus/OneiOS/releases/latest).
-2. Install the OneOS APK on your rooted Galaxy phone (KernelSU / Magisk) and open the **iOS** page.
-3. Let OneOS fetch the pinned Apple IPSW pieces directly from Apple's CDN and prelink the released `ONEIOS_CRYPTO=original` kernel locally on device — **no Apple binaries are distributed in this repository or its releases**.
-4. Tap **Switch to iOS**. Hold **Volume Up + Volume Down** at any time to return to One UI.
-
-Every runtime and kernel knob is configurable in `/data/local/tmp/oneios/config/xnuhost.conf` or the OneOS **Switches** screen — see [docs/switches.md](docs/switches.md).
-
-### Building from source
-
-**Prerequisites:** Linux x86_64 host (recommended for kernel & runtime builds) or macOS (Xcode, Android NDK 28.2, Rust 1.95+ with `aarch64-linux-android` and `aarch64-unknown-none`). Full guide: [docs/building.md](docs/building.md).
-
-```sh
-cargo build --release --manifest-path tools/oneios-tool/Cargo.toml
-T=tools/oneios-tool/target/release/oneios-tool
-
-# Fetch once; build the kernel, Metal RT/camera/sapd/FairPlay kit, helpers,
-# runtime package, and verified image with full CPU parallelism and shared caches.
-$T build all --profile 24B156
-
-# Any stage also works alone: build fetch/kernel/runtime/guest/helpers/package/image.
-$T build image --help
-```
-
-Long jobs run in tmux via `scripts/bg.sh NAME COMMAND...` (check status with `scripts/bg.sh -s NAME`).
-
-### Desktop GUI (optional)
-
-If you prefer a desktop companion over the CLI, [`tools/oneios-gui`](tools/oneios-gui/README.md) (**OneiOS Studio**) is a standalone GPU-rendered Rust app built on [Rune](https://github.com/anomalyco/rune) with OpenCode Desktop's design (adapted from [`anomalyco/opencode-rune`](https://github.com/anomalyco/opencode-rune), MIT) for both **Samsung / OneOS** and **Android One / Project Treble** phones:
-
-- **Auto-detects connected phones** over ADB & Fastboot and shows the mode in one colour everywhere (`Treble Boot (iOS)`, `Samsung / OneOS`, `Treble / Android One`, `Fastboot`), with one sentence on what to do next and that action as the main button.
-- **One-click workflows** for installing/updating the OneOS app, staging runtimes/kernels, editing `xnuhost.conf`, running Treble standalone or slot `_b` GSI setup, and kicking off source builds or fast host tests.
-- **Live & saved log workbench:** discovers on-phone logs in both `/data/local/tmp/oneios/logs/` and `session/`, streams `xnuhost.log` / `treble-init.log` / `dmesg` in real time, pulls root-owned logs for `oneios-tool log` / `ioslog` analysis, and provides 1-click copy / Markdown bug reports.
-
-```sh
-cargo run --manifest-path tools/oneios-gui/Cargo.toml
-```
-
-Full documentation and keyboard shortcuts: [tools/oneios-gui/README.md](tools/oneios-gui/README.md) · [docs/building.md §11](docs/building.md#11-desktop-gui-toolsoneios-gui).
+1. **Mali-G610 small-glyph striping & missing icons:** Small 16–58 px textures (Settings row icons, YouTube wordmark, small Safari glyphs) show horizontal row-stride striping; `iconservicesagent` hits `_asgDownH` / `_asgDownV` (`EntryNotFound`).
+2. **Camera & MediaTek Sensors:** Bridging `oneios-camera` (`H9ISP.mediacapture`) and MediaTek `ISensors` AIDL / `ASensorManager` (auto-rotation, ALS, proximity).
+3. **OriginOS & unlocked-bootloader Vivo devices:** Testing FuniOS on Vivo/iQOO devices with OriginOS or KVM-capable kernels.
+4. **Non-KVM overhead:** Reducing user-mode `mmap` / trap overhead (`[xnuhost-tasks]`) on locked-bootloader devices.
 
 ---
 
-## Known issues
+## Credits & Legal
 
-| Area | Current status | Details |
-|---|---|---|
-| **Thermals under load** | High CPU/SoC heat under sustained load; `backboardd` GPU memory growth and paging still being tuned | [docs/gpu.md](docs/gpu.md) · [docs/releases.md](docs/releases.md) |
-| **Camera preview** | Camera app opens to a black preview; sensor ID, format table, and Metal heap fixes landed on `main` (phone verification pending) | [docs/hardware.md](docs/hardware.md) §7 |
-| **Audio & video latency** | Speaker, volume keys, and HEVC encode work; audio output and video playback can still lag under load | [docs/hardware.md](docs/hardware.md) §6 |
-| **Auto-brightness & motion sensors** | Manual brightness slider works; ambient light sensor readings and motion sensors are not yet delivering live events | [docs/hardware.md](docs/hardware.md) §7 |
-| **Wi-Fi scan / join latency** | Joins and transfers data; initial scan and join remain slower than native | [docs/hardware.md](docs/hardware.md) |
-| **Out of scope** | Cellular modem, phone calls, SMS, Passcode, Face ID, and Apple Wallet are non-goals | — |
+FuniOS is a community fork of **[OneiOS](https://github.com/akshaynexus/OneiOS)** (MIT License). All upstream credits are preserved in [CREDITS.md](CREDITS.md) and [LICENSE](LICENSE).
 
-Resolved historical bringup issues and per-release test notes are tracked in [docs/releases.md](docs/releases.md) and [docs/hardware.md](docs/hardware.md).
-
----
-
-## Repository layout
-
-| Path | Contents |
-|---|---|
-| [`runtime/`](runtime) | Rust `xnuhost` hypervisor-less runner, loader, DRM/AHB display helper, hardware bridges, switches catalog, and packaging ([runtime/RUST.md](runtime/RUST.md)) |
-| [`kernel/`](kernel) | Hosted XNU 12377 build, `oneios-hosted/` patch series, device profiles, and `kernel.kc` prelink scripts |
-| [`drivers/`](drivers) | iOS-side kernel drivers for the host bridges (CPU, Wi-Fi/AWDL, Bluetooth, haptics, audio, brightness, camera) |
-| [`userland/`](userland) | iOS 27 root/Data tweaks, guest helpers, Metal (`metal2vulkan-rt` / Xclipse) and camera plug-ins |
-| [`tools/`](tools) | `oneios-tool` Rust CLI (`phone`, `log`, `ioslog`, `kernel`, `image`, `switches`, `json`), standalone Rune desktop app [`oneios-gui`](tools/oneios-gui/README.md), and hardware probes |
-| [`profiles/`](profiles) | Pinned IPSW manifests and per-device host profiles (`host-*.toml`) |
-| [`scripts/`](scripts) | Apple CDN fetchers, image assembly, release pipeline, and `tracker/sync-readme.sh` |
-| [`oneos/`](oneos) & [`app/`](app) | ABI contract and submodule for the OneOS companion app (`akshaynexus/OneOS`, branch `oneios`) |
-| [`docs/`](docs) | Architecture, build guide, hardware bringup, GPU stack, switches, device ports, and fork backport runbook |
-
----
-
-## Contributing and project rules
-
-- **No Apple files in git or releases.** IPSWs, cryptexes, kernelcaches, kexts, `kernel.kc`, and generated images stay in git-ignored `inputs/` and `out/`. Releases contain only OneiOS's own code and an Apple-free `ONEIOS_CRYPTO=original` `xnu.macho`.
-- **Keep S24 Ultra defaults intact.** Device ports live behind host profiles and runtime/kernel switches.
-- **No new Python.** Repo tooling is written in Rust (`oneios-tool`) or plain POSIX shell.
-- **Docs travel with code.** Update the corresponding doc in the same commit ([CLAUDE.md](CLAUDE.md)).
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) to port a new device or submit a PR, and [docs/fork-backport.md](docs/fork-backport.md) for the multi-agent fork backport workflow.
-
----
-
-## Credits
-
-### Upstream projects and foundations
-
-| Project | Authors / Maintainers | Contribution |
-|---|---|---|
-| [OneOS](https://github.com/fahadalijaved/OneOS) & [OneLineage](https://github.com/WeWaffles/OneLineage) | fahadalijaved, WeWaffles | Container hot-switch model and Android-side app foundation |
-| [UniXNU](https://github.com/UniXNU/UniXNU) & [Droid-VM](https://github.com/Droid-VM) | UniXNU & Droid-VM teams (incl. lateautumn233, HuJK) | XNU on non-Apple ARM64, `drm2kgsl`, NativeAdreno/NativeMetal, virtio guest drivers, and codec completion IRQs |
-| [iOSPlus10](https://github.com/akshaynexus/iOSPlus10) | akshaynexus | XNU and iOS userland bringup on Qualcomm devices, haptics/brightness work, and NegroniGL |
-| [Jesvi-iOS](https://github.com/jesvi-eulah/Jesvi-iOS) | jesvi-eulah (HakiOS) | Metal on Mesa Gallium for iOS 16.5 (AIR frontend & Metal device), ALS properties, and camera stream hooks |
-| [metal2vulkan](https://github.com/steelbrain/metal2vulkan) & [Mesa / Turnip](https://gitlab.freedesktop.org/mesa/mesa) | steelbrain, Mesa & Turnip contributors | Metal-to-Vulkan runtime (`metal2vulkan-rt`) and Adreno Vulkan / RadeonSI drivers |
-| [MysticGSI](https://github.com/MysticGSI/mysticgsi) | MysticGSI | System image build workflow model |
-| [Darling](https://github.com/darlinghq/darling) | Darling contributors | Mach and XNU-on-Linux architectural inspiration |
-| [ios-redfin](https://github.com/DenialOfGravity/ios-redfin), [ios-guacamole](https://github.com/coreycusick/ios-guacamole), [ios-garnet](https://github.com/rafsanbasunia/ios-garnet), [UniXNU-zizhan](https://github.com/qiumochen/UniXNU-zizhan), [ios-on-switch-lmao](https://github.com/brunostjohn/ios-on-switch-lmao) | dipa-studio, Corey Cusick, rafsanbasunia, qiumochen, brunostjohn | Qualcomm SEE sensor/ALS bridge, FigCapture camera & audio references, DisplayLinks/snapshot hooks, and AirDrop/AWDL/NECP fixes |
-
-### Device forks and community backports
-
-| Repository | Authors | Ported work |
-|---|---|---|
-| [YumikoHayamato/OneiOS](https://github.com/YumikoHayamato/OneiOS) | YumikoHayamato | Galaxy S25 Ultra bringup, 3-buffer AHardwareBuffer presenter (`display-present=ahb`), instant power key (`LockKeyDelay=0`) |
-| [Clysmic590/OneIOS-s25plus](https://github.com/Clysmic590/OneIOS-s25plus) | Clysmic590 | Galaxy S25+ host profile (`1440x3120@120`), runtime & Adreno fence fixes |
-| [NoNameBuilder/OneiOS](https://github.com/NoNameBuilder/OneiOS) | NoNameBuilder | Galaxy S25 profile, AAudio MMAP stall recovery, `ISupplicant` v3 / `wifi=cell`, display corner radius & thermal fixes |
-| [YMGPwcca/OneiOS](https://github.com/YMGPwcca/OneiOS) | Nguyễn Tuấn Nghĩa (YMGPwcca) | Galaxy S26 Ultra bringup, futex ACK/empty-flush/timer-disarm fixes, ARM64 `ldp`/`stp` stub & hot-path speedups |
-| [burugou05-wq/OneiOS](https://github.com/burugou05-wq/OneiOS) | burugou05-wq | Galaxy S26 base models (`m1q` SM8850 & `m1s` Exynos 2600), KernelSU `--ro-bind` mount helper |
-| [Musicalista/OneiOS-A56](https://github.com/Musicalista/OneiOS-A56) | Musicalista | Galaxy A56 (Exynos 1580, iOS 16.5) port, AIDL Bluetooth, and Xclipse `amdgpu` native-context renderer |
-| [orumanayurpanjayat-ux/OneiOS](https://github.com/orumanayurpanjayat-ux/OneiOS) | leusernamealadeen, orumanayurpanjayat-ux | Native refresh-rate takeover, Adreno shader fix switch, CI kernel fallback, and Bash 3.2 Metal build fixes |
-
-Commit-by-commit attribution: [CREDITS.md](CREDITS.md) · Upstream pins and licenses: [docs/references.md](docs/references.md)
-
----
-
-## License
-
-OneiOS's own code is licensed under the **MIT License** ([LICENSE](LICENSE)). Third-party and upstream components — including XNU patches under APSL-2.0 in `kernel/` and borrowed drivers/renderers listed in [docs/references.md](docs/references.md) and [kernel/NOTICE.kernel](kernel/NOTICE.kernel) — remain under their respective licenses.
-
-*OneiOS is an independent open-source project and is not affiliated with Apple Inc. or Samsung Electronics.*
-
-*perf-s24u-120fps (2026-12-03, not booted): native-120 fps opt-in switches built and host-tested for the S24 Ultra — `display-ack=send` (xnuhost conf: a direct frame's flush is answered at the send, the helper's copy beside the guest's next frame) and the `sheng-vsync-grid=1` boot-arg it stages with it (the vsync tick stays on its absolute 1/hz grid after a late fire); defaults untouched until the A/B phone boot (`frame:`/`touch:`/`thermal:` lines, oneios-display-report=10) — docs/switches.md "display-ack", docs/gpu.md "Frame pacing to 120 Hz".*
+FuniOS is not affiliated with Apple Inc. or vivo Mobile Communication Co., Ltd. iOS is Apple's software and is **not** distributed in this repository.

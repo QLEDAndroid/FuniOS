@@ -1,6 +1,6 @@
 # Vivo V27 5G (`V2231`) — iOS 27.0.1 (`24A446`) Port Status
 
-**Updated:** `2026-12-15` (`0041` `Library::function` `_`-strip fallback, `macos-15` + `sccache`/`ccache` Metal CI, `v27-focus.sh` notification silence)  
+**Updated:** `2026-12-15` (`0041` `Library::function` + `canon::select` `_`-strip fallback, `macos-26` + `sccache`/`ccache` Metal CI, `v27-focus.sh` notification silence)  
 **Current Status:** Live `--ram 1792M` + `ram-view=2304M` (`792x1760 @2x`) run on `10DD6F0C9T0010U` with `49438923791` (`0039` `VK_ARM_rasterization_order_attachment_access`, `0040` `512 KiB` `MODULE_BYTES`, `abi/` `2 -> 4` MSAA promotion, `metal.rs` `newLibraryWithSource:` fallback, `v27-focus.sh` `heads_up_notifications_enabled 0/1`, `oneios-icons-generation=10`) booted cleanly with `MemAvailable ~1.19–1.75 GiB`, `heads_up=0`, Mali `coarse_demand` + GED boost `36`, zero `problem` / `HeapTexture` / `budget_exceeded` / `GPU_REFUSAL` / `oneios-msl-fail` errors, refreshed Home Page 1/2 icons (`Calendar`, `Notes`, `Maps`, `News`, `App Store`, `Wallet`, `FaceTime`, `Music`, `iTunes Store`, `Weather`, `Stocks`, `Tips`, `Translate`, `Image Playground`), and `7.8–9.9` guest frames/s during swipe.  
 **Docs:** [Handoff](vivo_v27_context_handoff.md) · [Hardware RE](vivo-v27-hardware-re.md) · [Architecture Audit](vivo-v27-audit.md) · [Changelog](../CHANGELOG.md)
 

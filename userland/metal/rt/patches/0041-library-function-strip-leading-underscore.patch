@@ -1,4 +1,58 @@
-# Fallback to stripping a leading '_' in Library::function when exact lookup misses (fixes iconservicesagent _asgDownH/_asgDownV EntryNotFound).
+# Fallback to stripping a leading '_' in Library::function and canon::select when exact lookup misses (fixes iconservicesagent _asgDownH/_asgDownV EntryNotFound).
+diff --git a/crates/metal2vulkan-air/src/canon/mod.rs b/crates/metal2vulkan-air/src/canon/mod.rs
+index c3eca2a..661a3d9 100644
+--- a/crates/metal2vulkan-air/src/canon/mod.rs
++++ b/crates/metal2vulkan-air/src/canon/mod.rs
+@@ -1414,23 +1414,33 @@ fn diag_name(module: &Module, f: FuncId) -> DiagName {
+ 
+ /// The entry point named `entry`.
+ pub fn select<'a>(module: &Module, abi: &'a AirAbi, entry: &str) -> Result<&'a EntryPoint, Error> {
+-    let mut found = abi.entries.iter().filter(|e| {
+-        module
+-            .func(e.func)
+-            .and_then(|f| module.symbols().get(f.name))
+-            == Some(entry.as_bytes())
+-    });
+-    let first = found.next();
+-    match (first, found.next()) {
+-        (Some(ep), None) => Ok(ep),
+-        (Some(_), Some(_)) => Err(Error::InvalidRequest(RequestError::AmbiguousEntry {
+-            requested: DiagName::new(entry),
+-        })),
+-        (None, _) => Err(Error::InvalidRequest(RequestError::EntryNotFound {
+-            requested: DiagName::new(entry),
+-            available: u32::try_from(abi.entries.len()).unwrap_or(u32::MAX),
+-        })),
++    let lookup = |target: &str| {
++        let mut found = abi.entries.iter().filter(|e| {
++            module
++                .func(e.func)
++                .and_then(|f| module.symbols().get(f.name))
++                == Some(target.as_bytes())
++        });
++        match (found.next(), found.next()) {
++            (Some(ep), None) => Ok(Some(ep)),
++            (Some(_), Some(_)) => Err(Error::InvalidRequest(RequestError::AmbiguousEntry {
++                requested: DiagName::new(entry),
++            })),
++            (None, _) => Ok(None),
++        }
++    };
++    if let Some(ep) = lookup(entry)? {
++        return Ok(ep);
++    }
++    if let Some(stripped) = entry.strip_prefix('_') {
++        if let Some(ep) = lookup(stripped)? {
++            return Ok(ep);
++        }
+     }
++    Err(Error::InvalidRequest(RequestError::EntryNotFound {
++        requested: DiagName::new(entry),
++        available: u32::try_from(abi.entries.len()).unwrap_or(u32::MAX),
++    }))
+ }
+ 
+ /// Each refusal carries the call's location in the inlined body (the entry's function, block, and
 diff --git a/crates/metal2vulkan/src/library/function.rs b/crates/metal2vulkan/src/library/function.rs
 index a0c3321..763ac56 100644
 --- a/crates/metal2vulkan/src/library/function.rs

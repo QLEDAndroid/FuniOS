@@ -1,4 +1,4 @@
-# AI Agent Starter Prompts for FuniOS
+# AI Agent Starter Prompts for FuniOS (`FuniOS-Vivo-V27`)
 
 Copy and paste any of these prompts into **Codex CLI, Claude Code, Antigravity, Gemini CLI, or Cursor** inside your cloned FuniOS repository.
 
@@ -10,6 +10,7 @@ Copy and paste any of these prompts into **Codex CLI, Claude Code, Antigravity, 
 You are helping me port FuniOS (open-source fork of OneiOS) to my Android device.
 
 First, read AGENTS.md, docs/porting.md, and .agents/skills/funios-device-port/SKILL.md.
+Also check https://hackios.appaiproxy.com (iOSOnAnd) for reference ports sharing my SoC/GPU.
 
 My device info:
 - Brand / Model: <e.g., Vivo X100 / iQOO 12 / Xiaomi 14 / Galaxy S24>
@@ -18,12 +19,9 @@ My device info:
 - Bootloader / Root / KVM: <e.g., Unlocked + KVM / Locked + temporary root>
 - ADB serial (if connected): <run `adb devices`>
 
-Step 1: Do NOT guess device paths or panel modes. Push and run `templates/new-device/probe-device.sh` read-only on my phone to collect verified hardware facts.
-Step 2: Based strictly on the probe output, create:
-  - `profiles/host-<vendor>-<model>-<soc>.toml` (from `templates/new-device/host-vendor-model-soc.toml`)
-  - a matching device entry in `devices.json` and `runtime/bridges/hw/host_device.rs`
-  - `docs/<vendor>-<model>.md` (from `templates/new-device/device-port-record.md`)
-Step 3: Keep all edits isolated to my device so Vivo V27, Samsung, and other devices stay untouched. Report honestly what is verified vs. untested.
+Step 1: Do NOT guess device paths or panel modes. Run `python devkit/funios-devkit.py probe --serial <ADB_SERIAL>` read-only on my phone.
+Step 2: Run `python devkit/funios-devkit.py scaffold ...` and fill in verified hardware facts in `profiles/`, `devices.json`, `runtime/bridges/hw/host_device.rs`, and `docs/<vendor>-<model>.md`.
+Step 3: Validate config with `python devkit/funios-devkit.py check-boot-args <conf>`. Keep all edits isolated to my device and report honestly what is verified vs. unknown.
 ```
 
 ---
@@ -44,13 +42,10 @@ Rules:
 
 ---
 
-## Prompt 3: Safe On-Device ADB Boot & Telemetry Loop
+## Prompt 3: Safe On-Device ADB Boot & iOSOnAnd Status Update
 
 ```text
-Read AGENTS.md and .agents/skills/funios-adb-test-loop/SKILL.md.
+Read AGENTS.md, .agents/skills/funios-adb-test-loop/SKILL.md, and .agents/skills/funios-iosonand-tracker/SKILL.md.
 
-Run a safe, zero-flash FuniOS boot and telemetry check on my connected Android phone (`<ADB_SERIAL>`):
-- Use pure-LF `.sh` scripts pushed to `/data/local/tmp/` and executed via `su -c 'sh /data/local/tmp/x.sh && rm -f /data/local/tmp/x.sh'`.
-- Verify `xnuhost I memory:`, `xnuhost I perf:`, `xnuhost I frame:`, `oneios-cpu:`, `oneios-kill:`, CPU clocks, and `dumpsys thermalservice` SKIN temperature.
-- Report real-world bottlenecks honestly without sugarcoating.
+Run a safe, zero-flash FuniOS boot and telemetry check on my connected Android phone (`<ADB_SERIAL>`), validate config with `python devkit/funios-devkit.py check-boot-args`, and update `docs/iosonand-<device>.md` strictly from verified logs (never claiming unproven areas).
 ```

@@ -1,13 +1,13 @@
-# FuniOS (`FuniOS-Vivo-V27`) — AI Agent Working Rules
+# FuniOS (`FuniOS`)  EAI Agent Working Rules
 
 FuniOS is an open-source fork of OneiOS focused on Vivo (FuntouchOS / OriginOS) devices while maintaining multi-vendor support for Samsung, Xiaomi, Google, and other ARM64 Android phones.
 
 ## Non-Negotiable Safety Rules
 1. **Zero flash / zero partition writes** by default. Stage all runtime, config, and image files under `/data/local/tmp/oneios/` and `/data/local/tmp/staging/`.
 2. **Never commit Apple binaries or large dumps** (no IPSWs, `kernel.kc`, kexts, `.img`, `.tar.zst`, or raw device logs).
-3. **Never break other vendors:** All device-specific knobs live in `devices.json`, `profiles/`, and `runtime/bridges/hw/host_device.rs` — never hardcode device hacks into shared bridges.
+3. **Never break other vendors:** All device-specific knobs live in `devices.json`, `profiles/`, and `runtime/bridges/hw/host_device.rs`  Enever hardcode device hacks into shared bridges.
 4. **FuntouchOS / Android host safety:** Never kill `hwservicemanager`, never use `cgroup.freeze` on OEM UI UIDs, and always restore thermal policies and ringer state in cleanup traps.
-5. **Never disable `com.apple.bluetoothd`** in iOS `disabled.plist` — `audiomxd`'s `BTAudioHALPlugin` will poll `launchd` ~500–1,900x/s and pin `launchd[1]` at 100% CPU.
+5. **Never disable `com.apple.bluetoothd`** in iOS `disabled.plist`  E`audiomxd`'s `BTAudioHALPlugin` will poll `launchd` ~500 E,900x/s and pin `launchd[1]` at 100% CPU.
 6. **Honest reporting (iOSOnAnd rules):** Only claim `works` when proven by real hardware logs/captures; keep anything unproven as `unknown`; never gloss over stutter, freezes, or non-KVM limits.
 
 ## DevKit, Build & Device Workflow

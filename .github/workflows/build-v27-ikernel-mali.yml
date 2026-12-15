@@ -1,0 +1,94 @@
+name: Build V27 iKernel Mali vGPU
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [merge-upstream-ikernel]
+    paths:
+      - '.github/workflows/build-v27-ikernel-mali.yml'
+
+jobs:
+  build-mali-vgpu:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup NDK, Rust targets, and oneios-tool
+        run: |
+          set -euo pipefail
+          .github/scripts/setup-build.sh
+          rustup toolchain install nightly-2026-11-03 --profile minimal --target aarch64-linux-android --no-self-update
+
+      - name: Prepare pinned GPU sources (metal2vulkan + reims-vgpu)
+        run: |
+          set -euo pipefail
+          tools/oneios-tool/target/release/oneios-tool build ikernel gpu --gpu-parts sources
+
+      - name: Patch metal2vulkan for Mali-G610 (shaderInt64 optional)
+        run: |
+          set -euo pipefail
+          python3 - << 'PYEOF'
+          from pathlib import Path
+          import subprocess, sys
+
+          m2v = Path("out/ikernel-cache/gpu/src/metal2vulkan")
+          floor = m2v / "crates/metal2vulkan-runtime/src/floor.rs"
+          src = floor.read_text()
+
+          # 1. Move core.shader_int64 from REQUIRED to OPTIONAL in floor.rs
+          needle = "    feature!(core.shader_int64 => ShaderInt64),\n"
+          if needle not in src:
+              print("ERROR: could not find shader_int64 in floor.rs REQUIRED")
+              for i, line in enumerate(src.splitlines(), 1):
+                  if "shader_int64" in line or "ShaderInt64" in line:
+                      print(f"  floor.rs:{i}: {line}")
+              sys.exit(1)
+
+          src = src.replace(needle, "", 1)
+          opt_anchor = "pub(crate) const OPTIONAL: &[Feature] = &[\n"
+          if opt_anchor not in src:
+              print("ERROR: could not find OPTIONAL in floor.rs")
+              sys.exit(1)
+          src = src.replace(
+              opt_anchor,
+              opt_anchor + "    // Mali-G610 MC4 (Valhall) lacks shaderInt64; use uvec2 (lo, hi) addressing.\n" + needle,
+              1,
+          )
+          floor.write_text(src)
+          print("Patched floor.rs: moved core.shader_int64 to OPTIONAL")
+
+          # 2. Inspect derive.rs for ShaderInt64 gating
+          derive = m2v / "crates/metal2vulkan/src/device/derive.rs"
+          if derive.is_file():
+              dsrc = derive.read_text()
+              print("=== derive.rs ShaderInt64 lines ===")
+              for i, line in enumerate(dsrc.splitlines(), 1):
+                  if "ShaderInt64" in line or "shaderInt64" in line:
+                      print(f"  derive.rs:{i}: {line}")
+
+          # 3. Export clean mail patch into runtime/ikernel-gpuhost/patches/metal2vulkan/
+          subprocess.run(["git", "-C", str(m2v), "config", "user.name", "FuniOS"], check=True)
+          subprocess.run(["git", "-C", str(m2v), "config", "user.email", "funios@localhost"], check=True)
+          subprocess.run(["git", "-C", str(m2v), "add", "-A"], check=True)
+          subprocess.run(["git", "-C", str(m2v), "commit", "-m", "Mali-G610: move shaderInt64 from REQUIRED to OPTIONAL floor"], check=True)
+          out_patch = Path("runtime/ikernel-gpuhost/patches/metal2vulkan/0099-mali-g610-shader-int64-optional.patch")
+          patch_bytes = subprocess.check_output(["git", "-C", str(m2v), "format-patch", "-1", "--stdout"])
+          out_patch.write_bytes(patch_bytes)
+          print(f"Wrote {out_patch} ({len(patch_bytes)} bytes)")
+          PYEOF
+
+      - name: Build libreims_vgpu.so for Android arm64
+        run: |
+          set -euo pipefail
+          tools/oneios-tool/target/release/oneios-tool build ikernel gpu --gpu-parts lib
+          ls -lh out/ikernel/gpu/lib/libreims_vgpu.so
+
+      - name: Upload Mali-G610 libreims_vgpu.so artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: v27-ikernel-mali-vgpu
+          path: |
+            out/ikernel/gpu/lib/libreims_vgpu.so
+            runtime/ikernel-gpuhost/patches/metal2vulkan/0099-mali-g610-shader-int64-optional.patch
+          retention-days: 14

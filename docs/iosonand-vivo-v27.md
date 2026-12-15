@@ -1,6 +1,6 @@
 # Vivo V27 5G (`V2231`)  EiOSOnAnd Tracker Submission Sheet
 
-Ready-to-submit area-by-area compatibility status for **[iOSOnAnd](https://hackios.appaiproxy.com/)** once `FuniOS` is made public.
+Live area-by-area compatibility status of `QLEDAndroid/FuniOS` on **[iOSOnAnd](https://hackios.appaiproxy.com/)**: `https://hackios.appaiproxy.com/device/vivo-v27-5g`.
 
 ## Tracker Metadata
 
@@ -36,5 +36,5 @@ Ready-to-submit area-by-area compatibility status for **[iOSOnAnd](https://hacki
 
 ## Submitting via iOSOnAnd
 
-1. Make the GitHub repo public (and rename to `FuniOS` or `FuniOS` first so the URL is final).
+1. Repo is public as `QLEDAndroid/FuniOS`; the phone `vivo-v27-5g` is claimed by `@QLEDAndroid` (approved).
 2. Either submit via **"Add a phone or repo"** on `https://hackios.appaiproxy.com/` or use the iOSOnAnd CLI (`~/.local/share/iosonand/cli.mjs`, signed in via `node cli.mjs login` gist proof  Enever commit tokens).

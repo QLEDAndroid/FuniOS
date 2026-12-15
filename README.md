@@ -25,7 +25,7 @@ See [devices.json](devices.json) for the full machine-readable device list and [
 
 - **[FuniOS DevKit](devkit/funios-devkit.py)**  EZero-dependency Python CLI to probe phones (`probe`), scaffold new devices (`scaffold`), validate `xnuhost.conf` against the 1024-byte `boot-args` limit (`check-boot-args`), and export [iOSOnAnd](https://hackios.appaiproxy.com/) tracker payloads (`iosonand-export`).
 - **[Vivo V27 5G Port Record](docs/vivo-v27.md)**  EVerified hardware status, working config (`tools/v27/saved/`), Mali-G610 findings, and honest non-KVM benchmarks.
-- **[Vivo V27 5G iOSOnAnd Compatibility Sheet](docs/iosonand-vivo-v27.md)**  EArea-by-area status ready for `hackios.appaiproxy.com` once public.
+- **[Vivo V27 5G iOSOnAnd Compatibility Sheet](docs/iosonand-vivo-v27.md)**  EArea-by-area status tracked live at `https://hackios.appaiproxy.com/device/vivo-v27-5g` (repo `QLEDAndroid/FuniOS`).
 - **[Port FuniOS to Your Device](docs/porting.md)**  EStep-by-step guide for Vivo (FuntouchOS / OriginOS), Samsung, Xiaomi, and other Android phones.
 - **[AI Agent Starter Prompts](docs/agent-starter-prompt.md)**  EReady-to-paste prompts for Codex CLI, Claude Code, Antigravity, Gemini CLI, and Cursor, backed by 3 lean skills in `.agents/skills/` and templates in `templates/new-device/`.
 - **[Contributing Guide](CONTRIBUTING.md)** & **[Credits](CREDITS.md)**

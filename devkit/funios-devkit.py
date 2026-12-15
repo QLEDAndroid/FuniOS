@@ -6,7 +6,7 @@ Commands:
     python devkit/funios-devkit.py check-boot-args <path/to/xnuhost.conf>
     python devkit/funios-devkit.py scaffold --vendor xiaomi --model 14 --codename houji --soc SM8650 --gpu adreno
     python devkit/funios-devkit.py probe --serial <adb_serial> [--adb adb]
-    python devkit/funios-devkit.py iosonand-export --device vivo-v27
+    python devkit/funios-devkit.py iosonand-export --device vivo-v27-5g
 """
 
 from __future__ import annotations
@@ -246,7 +246,7 @@ def main() -> int:
     p_probe.set_defaults(func=cmd_probe)
 
     p_exp = sub.add_parser("iosonand-export", help="Print an iOSOnAnd tracker payload for a device")
-    p_exp.add_argument("--device", default="vivo-v27")
+    p_exp.add_argument("--device", default="vivo-v27-5g")
     p_exp.set_defaults(func=cmd_iosonand_export)
 
     args = parser.parse_args()
